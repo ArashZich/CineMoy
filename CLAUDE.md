@@ -12,5 +12,4 @@ Set up by `kit add` (claude-code-toolkit). Facts for Claude; the toolkit's globa
 Run the checks of the folder you changed (table above) before reporting; never claim a result you did not run.
 
 ## Agents
-`.claude/agents/`: `researcher` (haiku, read-only) · `architect` (opus, plans) · `coder` (sonnet, implements).
-agy has the same three in `.agents/agents/`. Stack checklists: the `kit-<stack>` skills (per machine, gitignored).
+Global from the kit (`~/.claude/agents/`, agy `~/.gemini/config/agents/`): `researcher` (cheap, read-only) · `architect` (strong, plans) · `coder` (mid, implements). No project copies. Stack checklists: the `kit-<stack>` skills (per machine, gitignored).
