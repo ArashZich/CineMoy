@@ -78,7 +78,11 @@ public class PlayerActivity extends Activity {
     public static final String EXTRA_DURATION = "duration";
     public static final String EXTRA_ENDED = "ended";
 
-    private static final float SYNC_STEP = 0.5f;
+    private static final long SEEK_MS = 10_000;
+    // Subtitle time = (video time − delay) × rate. The rate fixes a drift that grows over the film
+    // (subtitle made for a 25 / 24 fps release of a 23.976 fps video, or the reverse).
+    private static final double[] RATES = {1, 23.976 / 25, 25 / 23.976, 23.976 / 24, 24 / 23.976};
+    private static final String[] RATE_LABELS = {"Normal", "25 → 23.976", "23.976 → 25", "24 → 23.976", "23.976 → 24"};
     // Left-to-right mark: keeps "فارسی · Provider · release" in reading order in menus.
     private static final String LTR = "‎";
 
@@ -105,6 +109,8 @@ public class PlayerActivity extends Activity {
     private double[] cueStart = new double[0], cueEnd = new double[0];
     private CharSequence[] cueText = new CharSequence[0];
     private float delay;               // seconds; positive = subtitles later
+    private double rate = 1;
+    private Toast seekToast;
     private String shownKey = "";
     private int loadToken;
 
@@ -192,6 +198,8 @@ public class PlayerActivity extends Activity {
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http))
                         .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy(6)))
                 .setLoadControl(load)
+                .setSeekBackIncrementMs(SEEK_MS)
+                .setSeekForwardIncrementMs(SEEK_MS)
                 .build();
         view.setPlayer(player);
         view.setKeepScreenOn(true);
@@ -275,6 +283,38 @@ public class PlayerActivity extends Activity {
         }
         findViewById(R.id.subsBtn).setNextFocusDownId(androidx.media3.ui.R.id.exo_play_pause);
         findViewById(R.id.syncBtn).setNextFocusDownId(androidx.media3.ui.R.id.exo_play_pause);
+    }
+
+    /**
+     * With the controls hidden, Left / Right seek 10 s (instead of only showing the controls) and
+     * Space / Enter on a keyboard toggle play. With the controls up, the D-pad moves between buttons.
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int k = event.getKeyCode();
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        if (player != null && !view.isControllerFullyVisible()
+                && (k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            if (down) seekBy(k == KeyEvent.KEYCODE_DPAD_RIGHT ? SEEK_MS : -SEEK_MS);
+            return true;
+        }
+        if (player != null && k == KeyEvent.KEYCODE_SPACE) {
+            if (down && event.getRepeatCount() == 0) {
+                if (player.isPlaying()) player.pause(); else player.play();
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void seekBy(long ms) {
+        long dur = player.getDuration();
+        long to = Math.max(0, player.getCurrentPosition() + ms);
+        if (dur != C.TIME_UNSET) to = Math.min(to, Math.max(0, dur - 1000));
+        player.seekTo(to); // keeps play / pause as it was
+        if (seekToast != null) seekToast.cancel();
+        seekToast = Toast.makeText(this, (ms > 0 ? "+" : "−") + Math.abs(ms / 1000) + "s", Toast.LENGTH_SHORT);
+        seekToast.show();
     }
 
     @Override
@@ -436,7 +476,7 @@ public class PlayerActivity extends Activity {
     /** Shows the cues active at (position − delay); runs ~12 times a second. */
     private void renderSubtitles() {
         if (player == null) return;
-        double t = player.getCurrentPosition() / 1000.0 - delay;
+        double t = (player.getCurrentPosition() / 1000.0 - delay) * rate;
         StringBuilder key = new StringBuilder();
         List<Cue> active = new ArrayList<>();
         int lo = 0, hi = cueStart.length - 1, idx = -1;
@@ -463,37 +503,73 @@ public class PlayerActivity extends Activity {
             return;
         }
         float pad = getResources().getDisplayMetrics().density;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding((int) (16 * pad), (int) (12 * pad), (int) (16 * pad), 0);
+
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
-        row.setPadding((int) (16 * pad), (int) (16 * pad), (int) (16 * pad), 0);
-        Button earlier = new Button(this);
-        Button later = new Button(this);
         TextView value = new TextView(this);
-        earlier.setText(l("− 0.5s  earlier"));
-        later.setText(l("later  + 0.5s"));
-        earlier.setAllCaps(false);
-        later.setAllCaps(false);
         value.setTextSize(20);
-        value.setMinWidth((int) (90 * pad));
+        value.setMinWidth((int) (80 * pad));
         value.setGravity(Gravity.CENTER);
         Runnable show = () -> value.setText(String.format(Locale.US, "%+.1fs", delay));
         show.run();
-        earlier.setOnClickListener(v -> { delay = Math.round((delay - SYNC_STEP) * 10) / 10f; shownKey = ""; show.run(); });
-        later.setOnClickListener(v -> { delay = Math.round((delay + SYNC_STEP) * 10) / 10f; shownKey = ""; show.run(); });
-        row.addView(earlier);
-        row.addView(value);
-        row.addView(later);
+        float[] steps = {-1f, -0.1f, 0.1f, 1f};
+        Button focus = null;
+        for (int i = 0; i < steps.length; i++) {
+            final float step = steps[i];
+            Button b = new Button(this);
+            b.setAllCaps(false);
+            b.setText(String.format(Locale.US, step < 0 ? "−%s" : "+%s", Math.abs(step) >= 1 ? "1s" : "0.1"));
+            b.setOnClickListener(v -> { delay = Math.round((delay + step) * 10) / 10f; shownKey = ""; show.run(); });
+            if (i == 2) { row.addView(value); focus = b; }
+            row.addView(b);
+        }
+        box.addView(row);
+
+        TextView driftTitle = new TextView(this);
+        driftTitle.setText(l("Drift") + " — " + l("Use when the subtitle drifts further away as the film goes on"));
+        driftTitle.setPadding(0, (int) (12 * pad), 0, (int) (4 * pad));
+        box.addView(driftTitle);
+        LinearLayout rates = new LinearLayout(this);
+        rates.setOrientation(LinearLayout.HORIZONTAL);
+        rates.setGravity(Gravity.CENTER);
+        List<Button> rateButtons = new ArrayList<>();
+        Runnable markRate = () -> {
+            for (int i = 0; i < rateButtons.size(); i++) {
+                boolean on = Math.abs(RATES[i] - rate) < 1e-9;
+                rateButtons.get(i).setText((on ? "● " : "") + l(RATE_LABELS[i]));
+            }
+        };
+        for (int i = 0; i < RATES.length; i++) {
+            final double r = RATES[i];
+            Button b = new Button(this);
+            b.setAllCaps(false);
+            b.setTextSize(12);
+            b.setOnClickListener(v -> { rate = r; shownKey = ""; markRate.run(); });
+            rateButtons.add(b);
+            rates.addView(b);
+        }
+        markRate.run();
+        android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(this);
+        scroll.addView(rates);
+        box.addView(scroll);
+
+        final Button first = focus;
         AlertDialog dialog = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
                 .setTitle(l("Subtitle sync"))
-                .setMessage(l("If the text comes before the voices, press “later”. If it comes after, press “earlier”."))
-                .setView(row)
+                .setMessage(l("Text before the voices → +. Text after the voices → −."))
+                .setView(box)
                 .setPositiveButton(l("Done"), null)
                 .setNeutralButton(l("Reset"), null)
                 .create();
         dialog.setOnShowListener(d -> {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> { delay = 0; shownKey = ""; show.run(); });
-            later.requestFocus();
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                delay = 0; rate = 1; shownKey = ""; show.run(); markRate.run();
+            });
+            if (first != null) first.requestFocus();
         });
         dialog.show();
     }

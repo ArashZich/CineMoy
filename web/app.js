@@ -1101,8 +1101,8 @@ function libraryPage(id) {
 // ---------------------------------------------------------------- profile (name, totals, history)
 // The Android player's text, sent with each play request (see PlayerActivity.l).
 const NATIVE_TEXT = ['Off', 'In video', 'Track', 'No subtitles found for this video', 'Subtitles', 'Sync…', 'Subtitle: ', 'Subtitle failed to load',
-  'Sync works with the online subtitles. Choose one in Subtitles first.', '− 0.5s  earlier', 'later  + 0.5s', 'Subtitle sync',
-  'If the text comes before the voices, press “later”. If it comes after, press “earlier”.', 'Done', '%d peers · %s', 'storage almost full',
+  'Sync works with the online subtitles. Choose one in Subtitles first.', 'Subtitle sync',
+  'Text before the voices → +. Text after the voices → −.', 'Drift', 'Use when the subtitle drifts further away as the film goes on', 'Normal', 'Done', '%d peers · %s', 'storage almost full',
   'This source could not be loaded (too few peers?). Try another source.', 'Playback failed: ', 'Close', 'Reset'];
 const LANGUAGES = [['fa', 'فارسی'], ['en', 'English']];
 const HISTORY_PAGE = 100;
@@ -1710,15 +1710,30 @@ const player = (() => {
     return api(`/transcode?${st.srcQuery}&start=${Math.floor(start)}&audio=${st.audio}`);
   }
 
+  // Browsers refuse sound without a recent click (the probe can take longer than that):
+  // then start muted and turn the sound on at the next click or key press.
+  function tryPlay() {
+    return video.play().catch(err => {
+      if (err?.name !== 'NotAllowedError' || !st) return;
+      video.muted = true;
+      video.play().then(() => {
+        toast(T('Sound is muted by the browser. Click or press a key to turn it on.'), 6000);
+        const unmute = () => { video.muted = false; removeEventListener('pointerdown', unmute, true); removeEventListener('keydown', unmute, true); };
+        addEventListener('pointerdown', unmute, true);
+        addEventListener('keydown', unmute, true);
+      }).catch(() => { hideLoading(); $('#pPlay').focus(); });
+    });
+  }
+
   function setSource(start = 0) {
     if (isCompat()) {
-      st.offset = start;
+      st.offset = Math.floor(start); // the server starts at whole seconds; a fraction would shift subtitles
       video.src = transcodeUrl(start);
     } else {
       video.src = st.directUrl;
       if (start) video.addEventListener('loadedmetadata', () => (video.currentTime = start), { once: true });
     }
-    video.play().catch(() => {});
+    tryPlay();
   }
 
   function switchToCompat(reason) {
@@ -1732,7 +1747,13 @@ const player = (() => {
   }
 
   function seekTo(t) {
+    if (!st) return;
     t = Math.max(0, Math.min(t, (total() || Infinity) - 1));
+    // A seek keeps the play state: no buffer hold afterwards, and playback goes on by itself.
+    const wasPlaying = !video.paused || !!holdTimer;
+    if (holdTimer) releaseHold(false);
+    seekedAt = Date.now();
+    if (wasPlaying) video.addEventListener('seeked', () => { if (st && video.paused) tryPlay(); }, { once: true });
     if (isCompat()) {
       const rel = t - st.offset;
       const buffered = [...Array(video.buffered.length).keys()].some(i => rel >= video.buffered.start(i) && rel <= video.buffered.end(i));
@@ -1758,7 +1779,10 @@ const player = (() => {
     const saved = progress.get(meta.id);
     if (resumeAt == null && saved?.videoId === videoId && saved.pos > 30) resumeAt = saved.pos;
 
-    st = { meta, ep, stream, directUrl, srcQuery, videoId, mode: 'direct', offset: 0, audio: 0, delay: 0, probe: null, subs: null, subRef: null, cues: [] };
+    st = { meta, ep, stream, directUrl, srcQuery, videoId, mode: 'direct', offset: 0, audio: 0, delay: 0, rate: 1, subLang: '', probe: null, subs: null, subRef: null, cues: [] };
+    // The sync fitted the same file last time (same source ⇒ same timing).
+    const sameSrc = saved?.videoId === videoId && (stream.infoHash ? saved.src?.infoHash === stream.infoHash : saved.src?.url === stream.url);
+    if (sameSrc) { st.delay = Number(saved.subDelay) || 0; st.rate = Number(saved.subRate) || 1; }
     st.returnFocus = document.activeElement;
     if (window.CineMoyAndroid) return openNative(resumeAt);
 
@@ -1893,7 +1917,7 @@ const player = (() => {
   function tick() {
     if (!st) return;
     const t = now();
-    const html = st.cues.length ? cuesAt(t - st.delay).map(c => c.t.split('\n').map(l => `<span class="line" dir="auto">${fmtLine(l)}</span>`).join('')).join('') : '';
+    const html = st.cues.length ? cuesAt((t - st.delay) * st.rate).map(c => c.t.split('\n').map(l => `<span class="line" dir="auto">${fmtLine(l)}</span>`).join('')).join('') : '';
     if (html !== lastSubHtml) { overlay.innerHTML = html; lastSubHtml = html; }
     const d = total();
     const pct = d ? (t / d) * 100 : 0;
@@ -1913,42 +1937,80 @@ const player = (() => {
     if (panel.dataset.kind === 'subs') openSubsPanel(true); else openAudioPanel(true);
   }
 
+  // Subtitle timing: shown at subtitle time (video time − delay) × rate. The rate fixes a drift that
+  // grows over the film (subtitle made for a 25 / 24 fps release of a 23.976 fps video, or the reverse).
+  const RATES = [
+    { r: 1, label: 'Normal' },
+    { r: 23.976 / 25, label: '25 → 23.976' },
+    { r: 25 / 23.976, label: '23.976 → 25' },
+    { r: 23.976 / 24, label: '24 → 23.976' },
+    { r: 24 / 23.976, label: '23.976 → 24' },
+  ];
+  const fmtDelay = d => `${d > 0 ? '+' : ''}${d.toFixed(1)}s`;
+  function shiftSubs(d, absolute) {
+    if (!st) return;
+    st.delay = absolute ? d : Math.round((st.delay + d) * 10) / 10;
+    if (!st.cues.length) toast(T('Choose a subtitle first'));
+    else toast(T('Subtitle delay {delay} (Z / X)', { delay: fmtDelay(st.delay) }), 1500);
+    saveProgress();
+    refreshPanel();
+  }
+
   function openSubsPanel(keepFocus) {
-    const focusedRef = keepFocus && document.activeElement?.dataset?.ref;
+    const focusedKey = keepFocus && (document.activeElement?.dataset?.ref ?? document.activeElement?.dataset?.act ?? document.activeElement?.dataset?.lang);
     panel.dataset.kind = 'subs';
-    const list = st.subs;
     const LANG = { fa: 'فارسی', en: 'English', ar: 'العربية', tr: 'Türkçe' };
+    const all = st.subs;
+    const langs = all ? [...new Set(all.map(s => s.lang))] : [];
+    if (st.subLang && !langs.includes(st.subLang)) st.subLang = '';
+    const list = all && st.subLang ? all.filter(s => s.lang === st.subLang) : all;
+    const current = all?.find(s => s.ref === st.subRef);
+    const item = s => `<button class="opt focusable ${s.ref === st.subRef ? 'active' : ''}" data-ref="${s.ref}">
+            <div class="t" dir="auto">${s.ref === st.subRef ? '● ' : ''}${esc(s.label)}</div><div class="p">${s.match >= MATCH ? `<b class="match">✓ ${T('Matches this video')}</b> · ` : ''}${esc(LANG[s.lang] || s.lang)} · ${esc(s.provider)}${s.downloads ? ' · ⬇ ' + s.downloads : ''}${s.author ? ' · ' + esc(s.author) : ''}</div></button>`;
+    const matched = list?.filter(s => s.match >= MATCH) || [];
+    const others = list?.filter(s => s.match < MATCH) || [];
     panel.innerHTML = `
       <h3>${T('Subtitles')}</h3>
+      <p class="muted" style="font-size:.8rem;margin:.1rem 0 .5rem" dir="auto">${st.subRef === 'local' ? T('Local file') : current ? esc(`${current.provider} · ${current.label}`.slice(0, 80)) : T('Off')}</p>
       <div class="opt-row"><span class="muted">${T('Sync')}</span>
-        <button class="pill focusable" data-act="d-">−0.5s</button><span class="val">${st.delay > 0 ? '+' : ''}${st.delay.toFixed(1)}s</span><button class="pill focusable" data-act="d+">+0.5s</button>
-        <span class="muted" style="margin-left:.6rem">${T('Size')}</span>
+        <button class="pill focusable" data-act="d-1">−1s</button><button class="pill focusable" data-act="d-0.1">−0.1</button>
+        <span class="val">${fmtDelay(st.delay)}</span>
+        <button class="pill focusable" data-act="d0.1">+0.1</button><button class="pill focusable" data-act="d1">+1s</button>
+        ${st.delay ? `<button class="pill focusable" data-act="d0">${T('Reset')}</button>` : ''}
+      </div>
+      <p class="muted" style="font-size:.72rem;margin:.1rem 0 .4rem">${T('Subtitle too early → +, too late → −. Keys: Z / X')}</p>
+      <div class="opt-row"><span class="muted" title="${T('Use when the subtitle drifts further away as the film goes on')}">${T('Drift')}</span>
+        ${RATES.map((x, i) => `<button class="pill focusable ${Math.abs(st.rate - x.r) < 1e-9 ? 'primary' : ''}" data-act="r${i}">${T(x.label)}</button>`).join('')}
+      </div>
+      <div class="opt-row"><span class="muted">${T('Size')}</span>
         <button class="pill focusable" data-act="s-">A−</button><button class="pill focusable" data-act="s+">A+</button>
       </div>
+      ${langs.length > 1 ? `<div class="opt-row">${['', ...langs].map(l => `<button class="pill focusable ${(st.subLang || '') === l ? 'primary' : ''}" data-lang="${l}">${l ? esc(LANG[l] || l) : T('All')} ${l ? `(${all.filter(s => s.lang === l).length})` : ''}</button>`).join('')}</div>` : ''}
       <button class="opt focusable ${!st.subRef ? 'active' : ''}" data-ref="">${T('Off')}</button>
       ${st.subRef === 'local' ? `<button class="opt focusable active" data-ref="local"><div class="t">${T('Local file')}</div></button>` : ''}
       ${list == null ? `<div class="empty"><div class="spinner" style="margin:auto"></div>${T('Searching subtitles…')}</div>`
-        : list.length ? list.map(s => `<button class="opt focusable ${s.ref === st.subRef ? 'active' : ''}" data-ref="${s.ref}">
-            <div class="t" dir="auto">${esc(s.label)}</div><div class="p">${s.match >= MATCH ? `<b class="match">✓ ${T('Matches this video')}</b> · ` : ''}${esc(LANG[s.lang] || s.lang)} · ${esc(s.provider)}${s.downloads ? ' · ⬇ ' + s.downloads : ''}${s.author ? ' · ' + esc(s.author) : ''}</div></button>`).join('')
+        : list.length ? (matched.length ? `<p class="muted" style="font-size:.75rem;margin:.5rem 0 .2rem">✓ ${T('Matches this video')}</p>` + matched.map(item).join('') + (others.length ? `<p class="muted" style="font-size:.75rem;margin:.5rem 0 .2rem">${T('Other subtitles')}</p>` : '') : '') + others.map(item).join('')
         : `<div class="empty">${T('No subtitles found.')}</div>`}
       ${st.subErrors?.length ? `<p class="muted" style="font-size:.75rem">${st.subErrors.map(esc).join('<br>')}</p>` : ''}
       ${!settings.subdlKey ? `<p class="muted" style="font-size:.8rem">${T('Tip: add a free SubDL API key in Settings for many more Farsi subtitles.')}</p>` : ''}
       <label class="pill focusable" style="display:inline-block;margin-top:.6rem" tabindex="0">${T('Load from file…')}<input type="file" accept=".srt,.vtt,.ass,.ssa,.zip" hidden id="subFile"></label>`;
     panel.hidden = false;
     panel.querySelectorAll('.opt').forEach(b => b.onclick = () => selectSub(b.dataset.ref || null));
+    panel.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => { st.subLang = b.dataset.lang; openSubsPanel(true); });
     panel.querySelectorAll('[data-act]').forEach(b => b.onclick = () => {
       const a = b.dataset.act;
-      if (a === 'd-' || a === 'd+') st.delay = Math.round((st.delay + (a === 'd+' ? 0.5 : -0.5)) * 10) / 10;
-      else {
-        settings.subSize = Math.max(16, Math.min(72, settings.subSize + (a === 's+' ? 4 : -4)));
-        store.set('settings', settings); applySubStyle();
-      }
+      if (a[0] === 'd') { const v = Number(a.slice(1)); return a === 'd0' ? shiftSubs(0, true) : shiftSubs(v); }
+      if (a[0] === 'r') { st.rate = RATES[Number(a.slice(1))].r; saveProgress(); return openSubsPanel(true); }
+      settings.subSize = Math.max(16, Math.min(72, settings.subSize + (a === 's+' ? 4 : -4)));
+      store.set('settings', settings); applySubStyle();
       openSubsPanel(true);
-      panel.querySelector(`[data-act="${a}"]`).focus();
     });
     $('#subFile').onchange = e => e.target.files[0] && loadLocalSub(e.target.files[0]);
     if (!keepFocus) (panel.querySelector('.opt.active') || panel.querySelector('.focusable')).focus();
-    else if (focusedRef != null) panel.querySelector(`[data-ref="${focusedRef}"]`)?.focus();
+    else if (focusedKey != null) {
+      const sel = ['ref', 'act', 'lang'].map(k => `[data-${k}="${CSS.escape(focusedKey)}"]`).join(',');
+      (panel.querySelector(sel) || panel.querySelector('[data-act="d0.1"]'))?.focus();
+    }
   }
 
   function openAudioPanel(keepFocus) {
@@ -1984,6 +2046,7 @@ const player = (() => {
       videoId: st.videoId, season: ep?.season, episode: ep?.episode, pos, dur,
       // Resume uses the same source (same file, so the position and the subtitle sync still fit).
       src: stream.infoHash ? { infoHash: stream.infoHash, fileIdx: stream.fileIdx ?? null } : { url: stream.url },
+      subDelay: st.delay, subRate: st.rate,
     };
     progress.save(entry);
     watchHistory.record({ ...entry, epTitle: ep?.title });
@@ -2080,7 +2143,7 @@ const player = (() => {
   // Torrent data arrives in bursts. The browser resumes as soon as it has a fraction of a second,
   // which turns a slow torrent into constant stop/start; after a stall, hold until there is a cushion.
   const REBUFFER_S = 8, REBUFFER_MAX_MS = 30000;
-  let stalled = true, holdTimer = null;
+  let stalled = true, holdTimer = null, seekedAt = 0;
   function bufferedAhead() {
     const t = video.currentTime;
     for (let i = 0; i < video.buffered.length; i++) {
@@ -2092,18 +2155,18 @@ const player = (() => {
     const left = (isFinite(video.duration) ? video.duration : Infinity) - video.currentTime;
     if (holdTimer || bufferedAhead() >= Math.min(REBUFFER_S, left - 1)) return false;
     const since = Date.now();
-    video.pause();
-    showLoading(T('Buffering…'));
     holdTimer = setInterval(() => {
       if (!st || video.ended) return releaseHold(false);
       if (bufferedAhead() >= Math.min(REBUFFER_S, left - 1) || Date.now() - since > REBUFFER_MAX_MS) releaseHold(true);
     }, 500);
+    video.pause(); // after holdTimer is set, so the pause handler knows this is a hold
+    showLoading(T('Buffering…'));
     return true;
   }
   function releaseHold(resume) {
     clearInterval(holdTimer);
     holdTimer = null;
-    if (resume) video.play().catch(() => {});
+    if (resume) tryPlay();
   }
 
   // -------- video events
@@ -2111,12 +2174,17 @@ const player = (() => {
   video.addEventListener('emptied', () => { stalled = true; releaseHold(false); });
   video.addEventListener('playing', () => {
     if (holdTimer) releaseHold(false); // the viewer pressed play during the hold
-    else if (stalled) { stalled = false; if (holdForBuffer()) return; }
+    else if (stalled) {
+      stalled = false;
+      // Only a stall in normal playback waits for a cushion; after a seek the viewer wants it to go on.
+      if (Date.now() - seekedAt > 20000 && holdForBuffer()) return;
+    }
     hideLoading(); wake();
   });
   video.addEventListener('canplay', () => { if (!holdTimer) hideLoading(); });
   video.addEventListener('play', () => ($('#pPlay').innerHTML = ICON.pause));
-  video.addEventListener('pause', () => { $('#pPlay').innerHTML = ICON.play; wake(); });
+  // During a buffer hold the video is paused by us, not the viewer: keep the pause icon.
+  video.addEventListener('pause', () => { if (!holdTimer) $('#pPlay').innerHTML = ICON.play; wake(); });
   video.addEventListener('loadedmetadata', () => {
     // Audio plays but the video track can't be decoded (typically HEVC) → convert.
     if (st && !isCompat() && video.videoWidth === 0 && !switchToCompat(T('Video codec not supported here, converting with ffmpeg…')) && !serverConfig.ffmpeg) {
@@ -2133,7 +2201,10 @@ const player = (() => {
   video.addEventListener('ended', () => { if (nextEpisode()) { toast(T('Playing next episode…')); playNext(); } else close(); });
 
   // -------- controls
-  const togglePlay = () => (video.paused ? video.play() : video.pause());
+  const togglePlay = () => {
+    if (holdTimer) { releaseHold(false); $('#pPlay').innerHTML = ICON.play; return; } // pause asked during a buffer hold
+    if (video.paused) tryPlay(); else video.pause();
+  };
   $('#pPlay').onclick = togglePlay;
   $('#pRew').onclick = () => seekTo(now() - 10);
   $('#pFwd').onclick = () => seekTo(now() + 10);
@@ -2156,18 +2227,39 @@ const player = (() => {
     if (isBack) { if (!panel.hidden) closePanel(); else close(); return true; }
     if (!panel.hidden) return false; // let spatial nav move inside the panel
     const focused = document.activeElement;
-    const hidden = root.classList.contains('idle');
-    if (k === 'MediaPlayPause' || (k === ' ' && focused?.tagName !== 'BUTTON')) { togglePlay(); return true; }
+    // A keyboard (not a TV remote): arrows always seek / change volume, buttons are clicked with the mouse.
+    const hidden = root.classList.contains('idle') || hasKeyboard();
+    if (k === ' ') {
+      // Also when a button has focus: blur it, or the browser clicks it on keyup (−10s, Back…).
+      if (focused?.tagName === 'BUTTON' || focused?.tagName === 'LABEL') focused.blur();
+      togglePlay(); return true;
+    }
+    if (k === 'MediaPlayPause') { togglePlay(); return true; }
     if (k === 'MediaPlay' || code === 415) { video.play(); return true; }
     if (k === 'MediaPause' || code === 19) { video.pause(); return true; }
     if (k === 'MediaStop' || code === 413) { close(); return true; }
     if (k === 'MediaFastForward' || code === 417 || (k === 'ArrowRight' && (hidden || focused === seekBar))) { seekTo(now() + (e.shiftKey ? 60 : 10)); return true; }
     if (k === 'MediaRewind' || code === 412 || (k === 'ArrowLeft' && (hidden || focused === seekBar))) { seekTo(now() - (e.shiftKey ? 60 : 10)); return true; }
+    if (hasKeyboard() && (k === 'ArrowUp' || k === 'ArrowDown')) { changeVolume(k === 'ArrowUp' ? 0.1 : -0.1); return true; }
     if (hidden && (k === 'ArrowUp' || k === 'ArrowDown')) { $('#pPlay').focus(); return true; }
-    if (hidden && (k === 'Enter' || code === 23)) { togglePlay(); return true; }
-    if (k === 'f') { $('#pFull').onclick(); return true; }
-    if (k === 's' || k === 'c') { $('#pSubs').onclick(); return true; }
+    if (hidden && (k === 'Enter' || code === 23) && focused?.tagName !== 'BUTTON') { togglePlay(); return true; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return false;
+    const key = k.toLowerCase();
+    if (key === 'f') { $('#pFull').onclick(); return true; }
+    if (key === 's' || key === 'c') { $('#pSubs').onclick(); return true; }
+    if (key === 'm') { video.muted = !video.muted; toast(video.muted ? T('Muted') : T('Sound on')); return true; }
+    if (key === 'z' || key === 'x') { shiftSubs(key === 'x' ? 0.1 : -0.1); return true; }
+    if (key === 'n' && nextEpisode()) { playNext(); return true; }
     return false;
+  }
+  // A real keyboard was used (keys a TV remote does not have), or the device has a mouse.
+  function hasKeyboard() {
+    return !/tizen|web0s|webos|smart-tv|smarttv/i.test(navigator.userAgent) && matchMedia('(hover: hover) and (pointer: fine)').matches;
+  }
+  function changeVolume(d) {
+    video.muted = false;
+    video.volume = Math.round(Math.max(0, Math.min(1, video.volume + d)) * 10) / 10;
+    toast(T('Volume {n}%', { n: Math.round(video.volume * 100) }), 1200);
   }
 
   return { open, close, handleKey, isOpen: () => !!st, panel, root };
