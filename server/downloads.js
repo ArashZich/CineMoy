@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { options } from './options.js';
-import { getTorrent, pickFile, MIME } from './torrent.js';
+import { getTorrent, pickFile, MIME, touch } from './torrent.js';
 
 const DIR = options.downloadDir;
 const INDEX_FILE = path.join(DIR, 'downloads.json');
@@ -178,6 +178,7 @@ async function runJob(rec) {
       lastBytes = rec.downloaded;
       lastAt = now;
       rec.progress = rec.totalBytes ? Math.min(1, rec.downloaded / rec.totalBytes) : 0;
+      if (rec.infoHash) touch(rec.infoHash); // otherwise the torrent counts as idle and is dropped mid-download
       if (++ticks % 6 === 0) saveIndex();
     }, 500);
 

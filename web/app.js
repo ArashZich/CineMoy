@@ -1,5 +1,6 @@
 ﻿// CineMoy web client — no build step, so it runs as-is in Electron, browsers and TV web runtimes.
 import { t as T, pick, setLang, isFa } from './i18n.js';
+import { recordWatch, seedFromProgress, watchStats, groupByDay, fmtDate, fmtClock, dayLabel, faDigits } from './watchlog.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -16,16 +17,24 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('pp.' + k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('pp.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
-const DEFAULTS = { apiBase: '', torrentio: '', subdlKey: '', subLangs: 'fa,en', subAddons: '', subSize: 34, subColor: '#ffffff', subBg: 'rgba(0,0,0,0.52)', autoSub: true, quality: '1080p' };
+const DEFAULTS = { apiBase: '', torrentio: '', subdlKey: '', subLangs: 'fa,en', subAddons: '', subSize: 34, subColor: '#ffffff', subBg: 'rgba(0,0,0,0.52)', autoSub: true, quality: '1080p', profileName: '' };
 let settings = { ...DEFAULTS, ...store.get('settings', {}) };
 let serverConfig = { ffmpeg: false, defaults: {} };
+// Torrent download speed measured while playing (bytes/s), remembered across visits, so source
+// lists can tell which sources this connection streams without stopping.
+const netSpeed = () => store.get('netSpeed', 0);
+const recordSpeed = bps => { const old = netSpeed(); store.set('netSpeed', Math.round(old ? old * 0.8 + bps * 0.2 : bps)); };
 
 // ---------------------------------------------------------------- language
-const savedLang = store.get('lang', null);
+// Older builds of this fork kept the language in settings.lang; keep that choice.
+const savedLang = store.get('lang', null) ?? settings.lang ?? null;
 let lang = savedLang === 'fa' || savedLang === 'en'
   ? savedLang
   : (navigator.language || '').toLowerCase().startsWith('fa') ? 'fa' : 'en';
 setLang(lang);
+// Farsi shows Jalali dates, English Gregorian.
+const calendar = () => (lang === 'fa' ? 'jalali' : 'gregorian');
+const num = n => (lang === 'fa' ? faDigits(n) : String(n));
 
 // Static shell labels live in index.html as data-i18n* attributes; dynamic
 // views call T() when they render, so switching language just re-renders.
@@ -94,6 +103,7 @@ const ICON = {
   check: svg('m5 12.5 4.5 4.5L19 7.5'),
   x: svg('M6 6l12 12M18 6 6 18'),
   plus: svg('M12 5v14M5 12h14'),
+  user: svg('M12 12.5a4.2 4.2 0 1 0 0-8.4 4.2 4.2 0 0 0 0 8.4zM4.4 20.5c.9-3.9 3.9-5.8 7.6-5.8s6.7 1.9 7.6 5.8'),
   play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M8 5v14l11-7z"/></svg>',
   pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z"/></svg>',
   download: svg('M12 4v11m0 0-4-4m4 4 4-4M4 18.5h16'),
@@ -164,6 +174,27 @@ const brief = m => ({
   id: m.id, type: m.type, name: m.name, poster: m.poster, background: m.background, logo: m.logo,
   year: m.year, rating: m.rating, runtime: m.runtime, genres: (m.genres || []).slice(0, 3), description: (m.description || '').slice(0, 400),
 });
+
+// ---------------------------------------------------------------- watch history
+// Stored on this device. Unlike Continue watching, a finished title stays here.
+const watchHistory = (() => {
+  let log = store.get('history', []);
+  const save = () => store.set('history', log);
+  if (!store.get('historySeeded', false)) {
+    log = seedFromProgress(log, progress.all());
+    save();
+    store.set('historySeeded', true);
+  }
+  return {
+    all: () => log,
+    record(w) {
+      const next = recordWatch(log, w);
+      if (next !== log) { log = next; save(); }
+    },
+    remove(key) { log = log.filter(e => e.key !== key); save(); },
+    clear() { log = []; save(); },
+  };
+})();
 
 // ---------------------------------------------------------------- library (Favorites + watchlists)
 // Stored on this device, like Continue watching. "fav" is the built-in Favorites list; the rest
@@ -1067,6 +1098,99 @@ function libraryPage(id) {
   render();
   if (memo) { scrollTo(0, memo.y); restoreIn(view, memo); }
 }
+// ---------------------------------------------------------------- profile (name, totals, history)
+// The Android player's text, sent with each play request (see PlayerActivity.l).
+const NATIVE_TEXT = ['Off', 'In video', 'Track', 'No subtitles found for this video', 'Subtitles', 'Sync…', 'Subtitle: ', 'Subtitle failed to load',
+  'Sync works with the online subtitles. Choose one in Subtitles first.', '− 0.5s  earlier', 'later  + 0.5s', 'Subtitle sync',
+  'If the text comes before the voices, press “later”. If it comes after, press “earlier”.', 'Done', '%d peers · %s', 'storage almost full',
+  'This source could not be loaded (too few peers?). Try another source.', 'Playback failed: ', 'Close', 'Reset'];
+const LANGUAGES = [['fa', 'فارسی'], ['en', 'English']];
+const HISTORY_PAGE = 100;
+let historyShown = HISTORY_PAGE; // kept, so Back lands on a row that is still drawn
+const watchedTime = s => (s < 3600 ? T('{m} min', { m: num(Math.round(s / 60)) }) : T('{h} h', { h: num(Math.round(s / 360) / 10) }));
+
+function historyRow(e) {
+  const pct = e.dur ? Math.min(100, (e.pos / e.dur) * 100) : 0;
+  const status = e.views > 1 ? T('Finished · {views} times', { views: num(e.views) }) : e.views ? T('Finished') : T('{pct}% watched', { pct: num(Math.round(pct)) });
+  const sub = e.season != null ? `S${e.season} · E${e.episode}${e.epTitle ? ' · ' + e.epTitle : ''}` : e.year || '';
+  return `<div class="hist-row">
+    <a class="hist-link focusable" tabindex="0" href="${titleHref(e, e.videoId)}">
+      <div class="hist-art">${e.poster ? lazyImg(e.poster) : ''}</div>
+      <div class="hist-text">
+        <div class="hist-name" dir="auto">${esc(e.name)}</div>
+        ${sub ? `<div class="hist-sub" dir="auto">${esc(sub)}</div>` : ''}
+        <div class="hist-sub hist-meta"><span class="${e.views ? 'done' : ''}">${esc(status)}</span> · <span dir="auto">${esc(fmtClock(e.at, calendar()))}</span></div>
+        ${e.views ? '' : `<div class="tile-prog hist-prog"><i style="width:${pct}%"></i></div>`}
+      </div>
+    </a>
+    <button class="hist-x icon-btn focusable" data-remove="${esc(e.key)}" title="${esc(T('Remove from history'))}" aria-label="${esc(T('Remove {name} from history', { name: e.name }))}">${ICON.x}</button>
+  </div>`;
+}
+
+function profilePage() {
+  setTab('profile');
+  const memo = navMemory.get(hashKey());
+  if (memo) memo.focused = false;
+  setPage('profile', '<div class="page profile"><div id="profHead"></div><div id="histList"></div></div>');
+
+  const render = focus => {
+    const log = watchHistory.all();
+    const s = watchStats(log);
+    const since = log.length ? Math.min(...log.map(e => e.first)) : 0;
+    const name = settings.profileName || T('My profile');
+    const stat = (n, label) => `<div class="prof-stat"><b>${esc(typeof n === 'number' ? num(n) : n)}</b><span>${esc(label)}</span></div>`;
+    $('#profHead').innerHTML = `
+      <div class="prof-head">
+        <div class="prof-avatar">${settings.profileName ? esc([...settings.profileName][0].toUpperCase()) : ICON.user}</div>
+        <div class="prof-id">
+          <h1 class="page-title" dir="auto">${esc(name)}</h1>
+          ${since ? `<p class="muted">${T('Watching since {date}', { date: `<span dir="auto">${esc(fmtDate(since, calendar()))}</span>` })}</p>` : ''}
+        </div>
+        <button class="pill ghost focusable" id="profName">${T('Edit name')}</button>
+      </div>
+      <div class="prof-stats">${stat(s.movies, T('Movies'))}${stat(s.series, T('Series'))}${stat(s.episodes, T('Episodes'))}${stat(watchedTime(s.seconds), T('Watched'))}</div>
+      <div class="lib-bar prof-bar">
+        <div class="chips lib-tabs prof-lang" role="group" aria-label="${esc(T('Language'))}">${LANGUAGES.map(([v, label]) => `<button class="chip focusable ${v === lang ? 'active' : ''}" aria-pressed="${v === lang}" data-lang="${v}">${label}</button>`).join('')}</div>
+        <span class="spacer"></span>
+        ${log.length ? `<button class="pill focusable danger" id="histClear">${T('Clear history')}</button>` : ''}
+      </div>`;
+    const days = groupByDay(log.slice(0, historyShown));
+    $('#histList').innerHTML = log.length
+      ? days.map(d => `<section class="hist-group"><h2 class="hist-day" dir="auto">${esc(dayLabel(d.day, calendar()))}</h2><div class="hist-list">${d.items.map(historyRow).join('')}</div></section>`).join('')
+        + (log.length > historyShown ? `<button class="pill focusable hist-more" id="histMore">${T('Show more')}</button>` : '')
+      : `<div class="lib-empty">${ICON.user}<h2>${T('Nothing watched yet')}</h2>
+          <p>${T('Movies and episodes you watch show up here with their date.')}</p>
+          <a class="pill primary focusable" href="#/">${T('Find something to watch')}</a></div>`;
+
+    $('#profName').onclick = async () => {
+      const value = await ask({ title: T('Your name'), value: settings.profileName, ok: T('Save'), placeholder: T('Your name') });
+      if (value) { settings.profileName = value.trim().slice(0, 40); store.set('settings', settings); }
+      render('#profName');
+    };
+    view.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => switchLang(b.dataset.lang));
+    if ($('#histClear')) $('#histClear').onclick = async () => {
+      const ok = await ask({ title: T('Clear watch history?'), text: T('Continue watching and your lists stay as they are.'), ok: T('Clear'), danger: true });
+      if (ok) watchHistory.clear();
+      render(ok ? '#profName' : '#histClear');
+    };
+    if ($('#histMore')) $('#histMore').onclick = () => {
+      const next = $('#histList').querySelectorAll('.hist-row').length;
+      historyShown += HISTORY_PAGE;
+      render();
+      $('#histList').querySelectorAll('.hist-link')[next]?.focus();
+    };
+    $('#histList').querySelectorAll('[data-remove]').forEach((b, i) => b.onclick = () => {
+      watchHistory.remove(b.dataset.remove);
+      render();
+      const rows = $('#histList').querySelectorAll('[data-remove]');
+      (rows[Math.min(i, rows.length - 1)] || $('#profName')).focus();
+    });
+    if (typeof focus === 'string') $(focus)?.focus();
+  };
+  render();
+  if (memo) { scrollTo(0, memo.y); restoreIn(view, memo); }
+}
+
 const removable = m => `<button class="poster-card removable focusable" data-key="${esc(`${m.type}:${m.id}`)}" aria-label="${esc(T('Remove {name}', { name: m.name }))}">
     <div class="poster-art">${m.poster ? lazyImg(m.poster) : ''}<span class="remove-x">${ICON.x}</span></div>
     <div class="poster-name">${esc(m.name)}</div>
@@ -1346,6 +1470,9 @@ const sizeGB = s => {
   const m = /([\d.]+)\s*([KMGT])B/i.exec(s.size || '');
   return m ? Number(m[1]) * { K: 1e-6, M: 1e-3, G: 1, T: 1000 }[m[2].toUpperCase()] : 0;
 };
+const runtimeSecs = (meta, ep) => (Number(/^(\d+)/.exec(String(meta?.runtime ?? ''))?.[1]) || (ep || meta?.type === 'series' ? 45 : 110)) * 60;
+// Average speed a torrent source needs to play without stopping (+25% headroom); 0 = unknown.
+const needBps = (s, secs) => (s.infoHash && sizeGB(s) ? sizeGB(s) * 1e9 / secs * 1.25 : 0);
 const isHardCodec = s => HARD_CODEC.test(`${s.release} ${s.filename || ''} ${s.quality}`);
 // The Android player and ffmpeg compatibility mode decode everything; plain browsers don't.
 const canPlayHardCodecs = () => !!window.CineMoyAndroid || serverConfig.ffmpeg;
@@ -1358,13 +1485,23 @@ const QUALITY_ORDER = {
 // The source the "Play" button uses: preferred quality, well seeded, playable on this device,
 // not needlessly huge. `same` (last used source) and `bingeGroup` (same release as the previous
 // episode) win when present.
-function pickBest(list, { same, bingeGroup } = {}) {
+function pickBest(list, { same, bingeGroup, secs } = {}) {
   if (!list.length) return null;
   const again = same && list.find(s => (same.infoHash ? s.infoHash === same.infoHash && (s.fileIdx ?? null) === (same.fileIdx ?? null) : same.url && s.url === same.url));
   if (again) return again;
+  const score = sourceScore({ bingeGroup, secs });
+  return list.map(s => [score(s), s]).reduce((a, b) => (b[0] < a[0] ? b : a))[1];
+}
+
+// Lower is better. Also orders the source list, so its top entries are the ones Play would pick.
+function sourceScore({ bingeGroup, secs } = {}) {
   const order = QUALITY_ORDER[settings.quality] || QUALITY_ORDER['1080p'];
-  const score = s => {
+  const speed = netSpeed();
+  return s => {
     let x = order.indexOf(qOf(s)) * 100;
+    // Too big for the measured connection: it would keep stopping. Lower quality beats that.
+    const need = secs && speed ? needBps(s, secs) : 0;
+    if (need > speed) x += 250 + Math.min(200, (need / speed) * 20);
     if (s.infoHash) x += s.seeders < 3 ? 400 : -Math.min(60, Math.log2(s.seeders + 1) * 10);
     else x -= 60; // debrid link: instant
     if (isHardCodec(s) && !canPlayHardCodecs()) x += 300;
@@ -1377,7 +1514,6 @@ function pickBest(list, { same, bingeGroup } = {}) {
     if (bingeGroup && s.bingeGroup === bingeGroup) x -= 150;
     return x;
   };
-  return list.map(s => [score(s), s]).reduce((a, b) => (b[0] < a[0] ? b : a))[1];
 }
 
 async function detail(type, id, videoId) {
@@ -1464,30 +1600,44 @@ async function loadSources(meta, video) {
   // One-click play: resume with the same source if there is saved progress for this video.
   const saved = progress.get(meta.id);
   const resume = saved?.videoId === videoId && saved.pos > 30 ? saved : null;
-  const best = pickBest(list, { same: resume?.src });
-  const facts = [qOf(best), best.size, best.infoHash ? `👤 ${best.seeders}` : '⚡ Debrid'].filter(Boolean).map(esc).join(' · ');
+  const secs = runtimeSecs(meta, video);
+  const speed = netSpeed();
+  const best = pickBest(list, { same: resume?.src, secs });
+  const facts = [qOf(best), best.size, best.infoHash ? `👤 ${best.seeders}` : '⚡ Debrid',
+    speed && T('Your speed ~{speed}', { speed: fmtSpeed(speed) })].filter(Boolean).map(esc).join(' · ');
   actions.innerHTML = `<button class="pill primary play-btn focusable" id="playBest">▶ ${resume ? T('Resume{episode} · {time}', { episode: epLabel, time: fmtTime(resume.pos) }) : T('Play{episode}', { episode: epLabel })}</button>
     <button class="pill ghost lib-btn focusable" id="dlBest">${ICON.download}<span>${T('Download')}</span></button>
     <span class="play-src">${facts}</span>`;
   $('#playBest').onclick = () => player.open({ meta, video, stream: best });
   $('#dlBest').onclick = () => startDownload(meta, video, best);
+  if (best.infoHash) {
+    const tr = new URLSearchParams();
+    (best.trackers || []).slice(0, 6).forEach(x => tr.append('tr', x));
+    fetch(api(`/api/warm/${best.infoHash}?${tr}`)).catch(() => {}); // peers are ready by the time Play is pressed
+  }
   // On a TV nothing is focused after navigation: start on the Play button.
   if (!view.contains(document.activeElement) || document.activeElement === document.body) $('#playBest').focus();
 
   const hasHdr = list.some(s => !!hdrLabel(s));
   const qualities = ['All', ...['4K', '1080p', '720p', 'SD'].filter(q => list.some(s => qOf(s) === q)), ...(hasHdr ? ['HDR'] : [])];
   let filter = 'All';
+  const score = sourceScore({ secs });
+  const rank = new Map(list.map(s => [s, s === best ? -Infinity : score(s)]));
   const render = () => {
-    const shown = list.filter(s => filter === 'All' || (filter === 'HDR' ? !!hdrLabel(s) : qOf(s) === filter));
+    const shown = list.filter(s => filter === 'All' || (filter === 'HDR' ? !!hdrLabel(s) : qOf(s) === filter)).sort((a, b) => rank.get(a) - rank.get(b));
     box.innerHTML = shown.map(s => {
       const q = qOf(s);
       const hdr = hdrLabel(s);
       const idx = list.indexOf(s);
+      const need = speed ? needBps(s, secs) : 0;
+      const fit = !need ? '' : need <= speed
+        ? `<span class="badge fa">${T('Smooth on your connection')}</span>`
+        : `<span class="badge">${esc(T('Needs {speed}', { speed: fmtSpeed(need) }))}</span>`;
       return `<div class="src-row">
         <button class="src focusable" data-i="${idx}">
           <div class="q ${q === '4K' ? 'k4' : q === '1080p' ? 'p1080' : ''}">${q}</div>
           <div><div class="rel">${esc(s.release)}</div>
-            <div class="facts">${s === best ? `<span class="badge best">★ ${T('Best pick')}</span>` : ''}${hdr ? `<span class="badge hdr">${esc(hdr)}</span>` : ''}${s.size ? `<span>💾 ${esc(s.size)}</span>` : ''}${s.infoHash ? `<span class="seed">👤 ${s.seeders}</span>` : '<span class="seed">⚡ Debrid</span>'}
+            <div class="facts">${s === best ? `<span class="badge best">★ ${T('Best pick')}</span>` : ''}${hdr ? `<span class="badge hdr">${esc(hdr)}</span>` : ''}${s.size ? `<span>💾 ${esc(s.size)}</span>` : ''}${s.infoHash ? `<span class="seed">👤 ${s.seeders}</span>` : '<span class="seed">⚡ Debrid</span>'}${fit}
               ${s.source ? `<span>${esc(s.source)}</span>` : ''}
               ${FARSI_AUDIO.test(s.release + s.filename) ? `<span class="badge fa">${T('Farsi audio')}</span>` : ''}
               ${isHardCodec(s) && !canPlayHardCodecs() ? `<span class="badge" title="${esc(T('Browsers usually cannot decode this codec. Install ffmpeg on the server.'))}">${T('may not play')}</span>` : ''}
@@ -1647,13 +1797,21 @@ const player = (() => {
   }
 
   function pollStatus(hash) {
+    let samples = 0;
+    const need = needBps(st.stream, runtimeSecs(st.meta, st.ep));
     const tick = async () => {
       try {
         const s = await getJSON(`/api/status/${hash}`);
         if (s.state === 'idle') return;
-        const txt = T('{peers} peers · ⬇ {speed}', { peers: s.peers, speed: fmtSpeed(s.downloadSpeed) });
+        // Skip the first ~12 s while peers are still being found; a finished download says nothing.
+        const measuring = s.state === 'ready' && s.peers > 0 && s.progress < 0.97 && ++samples > 8;
+        if (measuring) recordSpeed(s.downloadSpeed);
+        const txt = T('{peers} peers · ⬇ {speed}', { peers: num(s.peers), speed: fmtSpeed(s.downloadSpeed) });
         $('#pStats').textContent = txt;
-        if (!loading.hidden && $('#loadingText')) $('#loadingText').textContent = (s.state === 'ready' ? T('Buffering…') : T('Connecting to peers…')) + '\n' + txt;
+        const tooSlow = measuring && need && netSpeed() < need
+          ? '\n' + T('Your speed is {speed}, this source needs about {need}. Pick a smaller source.', { speed: fmtSpeed(netSpeed()), need: fmtSpeed(need) })
+          : '';
+        if (!loading.hidden && $('#loadingText')) $('#loadingText').textContent = (s.state === 'ready' ? T('Buffering…') : T('Connecting to peers…')) + '\n' + txt + tooSlow;
       } catch { /* server busy */ }
     };
     tick();
@@ -1821,12 +1979,14 @@ const player = (() => {
   function saveProgress(pos = now(), dur = total()) {
     if (!st || !dur || pos < 5) return;
     const { meta, ep, stream } = st;
-    progress.save({
+    const entry = {
       ...brief(meta),
       videoId: st.videoId, season: ep?.season, episode: ep?.episode, pos, dur,
       // Resume uses the same source (same file, so the position and the subtitle sync still fit).
       src: stream.infoHash ? { infoHash: stream.infoHash, fileIdx: stream.fileIdx ?? null } : { url: stream.url },
-    });
+    };
+    progress.save(entry);
+    watchHistory.record({ ...entry, epTitle: ep?.title });
   }
 
   // -------- Android: playback goes to the native ExoPlayer, which decodes every common
@@ -1847,6 +2007,7 @@ const player = (() => {
     const { meta, ep, stream } = st;
     // The native player draws these subtitles itself (so it can shift them for sync).
     window.CineMoyAndroid.play(JSON.stringify({
+      labels: Object.fromEntries(NATIVE_TEXT.map(text => [text, T(text)])),
       url: abs(st.directUrl),
       title: meta.name,
       subtitle: ep ? `S${ep.season} · E${ep.episode}${ep.title ? ' · ' + ep.title : ''}` : String(meta.year || ''),
@@ -1884,7 +2045,7 @@ const player = (() => {
     showLoading(T('Finding S{season}E{episode}…', { season: next.season, episode: next.episode }));
     try {
       const list = await cachedJSON(streamsPath('series', next.id), 5 * 60 * 1000);
-      const pick = pickBest(list, { bingeGroup: stream.bingeGroup });
+      const pick = pickBest(list, { bingeGroup: stream.bingeGroup, secs: runtimeSecs(meta, next) });
       if (!pick) throw new Error(T('No sources for next episode'));
       open({ meta, video: next, stream: pick, resumeAt: 0 });
     } catch (e) {
@@ -2544,6 +2705,7 @@ function router() {
   if (document.activeElement !== $('#searchInput')) { $('#searchInput').value = ''; updateSearchClear(); }
   if (h === '#/downloads') return downloadsPage();
   if (h === '#/donate') return donatePage();
+  if (h === '#/profile') return profilePage();
   if (h === '#/discover') return discoverPage();
   if ((m = h.match(/^#\/browse\/(movie|series)\/(top|year|imdbRating)\/([^/]*)$/))) return browse(m[1], m[2], decodeURIComponent(m[3]));
   if ((m = h.match(/^#\/library(?:\/([^/]+))?$/))) return libraryPage(m[1] && decodeURIComponent(m[1]));

@@ -10,7 +10,7 @@
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;700;800&display=swap">
-  <link rel="stylesheet" href="style.css?v=12">
+  <link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
   <div id="ambientBg" aria-hidden="true"><img alt=""><img alt=""></div>
@@ -36,6 +36,9 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M4 18.5h16"/></svg>
         <span class="side-dot" id="dlDot" hidden></span>
       </a>
+      <a class="side-btn focusable" href="#/profile" data-tab="profile" tabindex="0" title="Profile" aria-label="Profile" data-i18n-title="Profile" data-i18n-aria="Profile">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12.5a4.2 4.2 0 1 0 0-8.4 4.2 4.2 0 0 0 0 8.4zM4.4 20.5c.9-3.9 3.9-5.8 7.6-5.8s6.7 1.9 7.6 5.8"/></svg>
+      </a>
       <a class="side-btn side-donate focusable" href="#/donate" data-tab="donate" tabindex="0" title="Donate" aria-label="Donate" data-i18n-title="Donate" data-i18n-aria="Donate">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3s-7.3-4.5-9.4-8.9C1.1 8.2 3.1 4.6 6.7 4.6c2.2 0 3.9 1.2 5.3 3.1 1.4-1.9 3.1-3.1 5.3-3.1 3.6 0 5.6 3.6 4.1 6.8-2.1 4.4-9.4 8.9-9.4 8.9z"/></svg>
       </a>
@@ -57,6 +60,7 @@
       <a class="tab focusable" href="#/discover" data-tab="discover" tabindex="0" data-i18n="Discover">Discover</a>
       <a class="tab focusable" href="#/library" data-tab="library" tabindex="0" data-i18n="My List">My List</a>
       <a class="tab focusable" href="#/downloads" data-tab="downloads" tabindex="0" data-i18n="Downloads">Downloads</a>
+      <a class="tab focusable" href="#/profile" data-tab="profile" tabindex="0" data-i18n="Profile">Profile</a>
     </nav>
     <form id="searchForm" role="search">
       <svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -130,6 +134,6 @@
   <dialog id="tvkb" aria-labelledby="tvkbTitle"></dialog>
   <div id="toast" hidden role="status" aria-live="polite"></div>
 
-  <script src="app.js?v=12" type="module"></script>
+  <script src="app.js?v=13" type="module"></script>
 </body>
 </html>

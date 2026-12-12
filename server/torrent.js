@@ -42,8 +42,7 @@ fs.rmSync(CACHE_DIR, { recursive: true, force: true });
 const { torrentPort, uploadLimit } = options;
 const client = new WebTorrent({
   maxConns: MAX_CONNS,
-  torrentPort,
-  dhtPort: torrentPort,
+  torrentPort, // TCP + uTP (UDP). The DHT keeps a random port: on the same UDP port the bind fails and the client dies.
   uploadLimit: uploadLimit >= 0 ? uploadLimit * 1024 : -1,
 });
 client.on('error', e => console.error('[torrent]', e.message));
@@ -82,6 +81,25 @@ export function getTorrent(infoHash, extraTrackers = []) {
   rec.ready.catch(() => drop(infoHash));
   active.set(infoHash, rec);
   return rec.ready;
+}
+
+// Keeps a torrent that is in use (a stream or a download) from being evicted or dropped as idle.
+export function touch(infoHash) {
+  const rec = active.get(String(infoHash).toLowerCase());
+  if (rec) rec.lastUsed = Date.now();
+}
+
+// Start finding peers and fetching metadata before Play is pressed. Only takes a free slot or one
+// nobody has used for a minute, so it never stops a stream or a download that is running.
+const WARM_EVICT_MS = 60 * 1000;
+export function warm(infoHash, extraTrackers = []) {
+  const hash = String(infoHash).toLowerCase();
+  if (active.has(hash)) return;
+  if (active.size >= MAX_ACTIVE) {
+    const oldest = Math.min(...[...active.values()].map(r => r.lastUsed));
+    if (Date.now() - oldest < WARM_EVICT_MS) return;
+  }
+  getTorrent(hash, extraTrackers).catch(() => {});
 }
 
 function drop(infoHash) {
