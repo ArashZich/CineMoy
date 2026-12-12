@@ -35,6 +35,15 @@ public class MainActivity extends Activity {
 
     private WebView web;
     private View splash;
+    private String pendingHash = "";
+
+    private static String extractDeepHash(Intent intent) {
+        if (intent == null || intent.getData() == null) return "";
+        Uri u = intent.getData();
+        if (!"cinemoy".equals(u.getScheme()) || !"title".equals(u.getHost())) return "";
+        String p = u.getPath();
+        return (p != null && p.length() > 1) ? "#/title" + p : "";
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -50,7 +59,8 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true); // settings, continue-watching
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setUserAgentString(s.getUserAgentString() + " CineMoyAndroid/1");
-        web.setBackgroundColor(0xFF110C1B);
+        web.setBackgroundColor(0xFF0B0A09);
+        pendingHash = extractDeepHash(getIntent());
         web.addJavascriptInterface(new Bridge(), "CineMoyAndroid");
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -70,6 +80,11 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 splash.setVisibility(View.GONE);
                 web.requestFocus();
+                if (!pendingHash.isEmpty()) {
+                    String h = pendingHash;
+                    pendingHash = "";
+                    web.evaluateJavascript("location.hash=" + JSONObject.quote(h), null);
+                }
             }
         });
 
@@ -84,10 +99,27 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             boolean ready = NodeEngine.waitUntilReady(45_000);
             runOnUiThread(() -> {
-                if (ready) web.loadUrl(NodeEngine.BASE_URL + "/");
-                else recoverEngine();
+                if (ready) {
+                    String target = NodeEngine.BASE_URL + "/" + pendingHash;
+                    pendingHash = "";
+                    web.loadUrl(target);
+                } else recoverEngine();
             });
         }, "engine-wait").start();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String h = extractDeepHash(intent);
+        if (!h.isEmpty()) {
+            if (web != null && splash.getVisibility() == View.GONE) {
+                web.evaluateJavascript("location.hash=" + JSONObject.quote(h), null);
+            } else {
+                pendingHash = h;
+            }
+        }
     }
 
     /** Restarts automatically once; if that didn't help, asks the user (avoids a restart loop). */
@@ -122,6 +154,27 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() { // Android 12 and older
         handleBack();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (web != null) web.onResume();
+    }
+
+    @Override
+    protected void onStop() {
+        if (web != null) web.onPause();
+        super.onStop();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (web != null && level >= TRIM_MEMORY_RUNNING_LOW) {
+            web.freeMemory();
+        }
     }
 
     @Override
@@ -253,6 +306,21 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void restart() {
             runOnUiThread(() -> RestartActivity.restart(MainActivity.this));
+        }
+
+        @JavascriptInterface
+        public boolean isAndroidTv() {
+            return TvChannels.isAndroidTv(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void syncTvChannel(String json) {
+            TvChannels.syncAsync(MainActivity.this, json);
+        }
+
+        @JavascriptInterface
+        public void addToTvHome(String itemJson) {
+            TvChannels.addAndPromptAsync(MainActivity.this, itemJson);
         }
     }
 }

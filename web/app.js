@@ -1,6 +1,6 @@
-// CineMoy web client — no build step, so it runs as-is in Electron, browsers and TV web runtimes.
-import { recordWatch, seedFromProgress, watchStats, groupByDay, fmtDate, fmtClock, dayLabel, faDigits } from './watchlog.js?v=9';
-import { t, lang, calendar, translateDom } from './i18n.js?v=9';
+﻿// CineMoy web client — no build step, so it runs as-is in Electron, browsers and TV web runtimes.
+import { t as T, pick, setLang, isFa } from './i18n.js';
+import { recordWatch, seedFromProgress, watchStats, groupByDay, fmtDate, fmtClock, dayLabel, faDigits } from './watchlog.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -10,19 +10,69 @@ const fmtTime = s => {
   return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 };
 const fmtSpeed = b => (b > 1048576 ? (b / 1048576).toFixed(1) + ' MB/s' : Math.round(b / 1024) + ' KB/s');
+const fmtBytes = b => (!b ? '0 MB' : b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : (b / 1048576).toFixed(0) + ' MB');
 
 // ---------------------------------------------------------------- storage
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('pp.' + k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('pp.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
-const DEFAULTS = { apiBase: '', torrentio: '', subdlKey: '', subLangs: 'fa,en', subAddons: '', subSize: 34, autoSub: true, quality: '1080p', profileName: '' };
+const DEFAULTS = { apiBase: '', torrentio: '', subdlKey: '', subLangs: 'fa,en', subAddons: '', subSize: 34, subColor: '#ffffff', subBg: 'rgba(0,0,0,0.52)', autoSub: true, quality: '1080p', profileName: '' };
 let settings = { ...DEFAULTS, ...store.get('settings', {}) };
+let serverConfig = { ffmpeg: false, defaults: {} };
 // Torrent download speed measured while playing (bytes/s), remembered across visits, so source
 // lists can tell which sources this connection streams without stopping.
 const netSpeed = () => store.get('netSpeed', 0);
 const recordSpeed = bps => { const old = netSpeed(); store.set('netSpeed', Math.round(old ? old * 0.8 + bps * 0.2 : bps)); };
-let serverConfig = { ffmpeg: false, defaults: {} };
+
+// ---------------------------------------------------------------- language
+// Older builds of this fork kept the language in settings.lang; keep that choice.
+const savedLang = store.get('lang', null) ?? settings.lang ?? null;
+let lang = savedLang === 'fa' || savedLang === 'en'
+  ? savedLang
+  : (navigator.language || '').toLowerCase().startsWith('fa') ? 'fa' : 'en';
+setLang(lang);
+// Farsi shows Jalali dates, English Gregorian.
+const calendar = () => (lang === 'fa' ? 'jalali' : 'gregorian');
+const num = n => (lang === 'fa' ? faDigits(n) : String(n));
+
+// Static shell labels live in index.html as data-i18n* attributes; dynamic
+// views call T() when they render, so switching language just re-renders.
+function applyShell() {
+  const root = document.documentElement;
+  root.lang = lang;
+  root.dir = lang === 'fa' ? 'rtl' : 'ltr';
+  document.body.classList.toggle('fa', lang === 'fa');
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = T(el.dataset.i18n); });
+  document.querySelectorAll('[data-i18n-title]').forEach(el => { el.title = T(el.dataset.i18nTitle); });
+  document.querySelectorAll('[data-i18n-aria]').forEach(el => el.setAttribute('aria-label', T(el.dataset.i18nAria)));
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = T(el.dataset.i18nPlaceholder); });
+  for (const el of [$('#langBtn'), $('#sideLangBtn')]) {
+    if (!el) continue;
+    el.textContent = lang === 'fa' ? 'EN' : 'فا';
+    el.title = lang === 'fa' ? 'تغییر به انگلیسی' : 'تغییر به فارسی';
+    el.setAttribute('aria-label', lang === 'fa' ? 'Switch to English' : 'Switch to Farsi');
+  }
+}
+
+function switchLang(next) {
+  const value = next === 'fa' ? 'fa' : 'en';
+  if (value === lang) return;
+  lang = value;
+  setLang(lang);
+  store.set('lang', lang);
+  applyShell();
+  const overlay = $('#player');
+  if (overlay && !overlay.hidden) {
+    const panel = $('#panel');
+    if (panel) panel.hidden = true;
+    toast(lang === 'fa' ? 'زبان فارسی فعال شد' : 'English is on', 1800);
+  } else {
+    router();
+    toast(lang === 'fa' ? 'زبان فارسی فعال شد' : 'English is on', 1800);
+  }
+}
+
 
 const api = p => (settings.apiBase || '').replace(/\/+$/, '') + p;
 async function getJSON(p) {
@@ -54,13 +104,57 @@ const ICON = {
   x: svg('M6 6l12 12M18 6 6 18'),
   plus: svg('M12 5v14M5 12h14'),
   user: svg('M12 12.5a4.2 4.2 0 1 0 0-8.4 4.2 4.2 0 0 0 0 8.4zM4.4 20.5c.9-3.9 3.9-5.8 7.6-5.8s6.7 1.9 7.6 5.8'),
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M8 5v14l11-7z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z"/></svg>',
+  download: svg('M12 4v11m0 0-4-4m4 4 4-4M4 18.5h16'),
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  tv: svg('M3 6h18v11H3zM8 21h8M12 17v4'),
+  chevLeft: svg('m15 6-6 6 6 6'),
+  chevRight: svg('m9 6 6 6-6 6'),
+  kb: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12.5h.01M10 12.5h.01M14 12.5h.01M18 12.5h.01M8 16h8"/></svg>',
 };
 
+const kbRowHtml = (inputHtml, targetId, label) =>
+  `<div class="input-row">${inputHtml}<button type="button" class="kb-trigger focusable" data-kb="${esc(targetId)}" data-kb-label="${esc(label)}" aria-label="${esc(T('TV Keyboard'))}" title="${esc(T('TV Keyboard'))}">${ICON.kb}</button></div>`;
+
 function toast(msg, ms = 3500) {
-  const t = $('#toast');
-  t.textContent = msg; t.hidden = false;
+  const el = $('#toast');
+  el.textContent = msg; el.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), ms);
+  toast.timer = setTimeout(() => (el.hidden = true), ms);
+}
+
+async function copyText(text) {
+  if (!text) return toast(T('No link available to copy'));
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return toast(T('Copied link to clipboard'), 2200);
+    }
+  } catch { /* fallback for HTTP LAN origins */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+    document.body.append(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    toast(ok ? T('Copied link to clipboard') : T('Could not copy link'), 2200);
+  } catch {
+    toast(T('Could not copy link'), 2400);
+  }
+}
+
+function streamCopyUrl(s, meta, video) {
+  if (!s) return '';
+  if (s.url) return s.url;
+  if (!s.infoHash) return '';
+  const name = video ? `${meta.name} S${video.season}E${video.episode}` : (meta.name || s.release || s.infoHash);
+  const tr = (s.trackers || []).slice(0, 8).map(t => `&tr=${encodeURIComponent(t)}`).join('');
+  return `magnet:?xt=urn:btih:${s.infoHash}&dn=${encodeURIComponent(name)}${tr}`;
 }
 
 // ---------------------------------------------------------------- progress (continue watching)
@@ -139,6 +233,9 @@ const library = (() => {
   };
 })();
 
+// Stored list names stay English for portability; the two defaults are shown localized.
+const listLabel = l => (l.id === 'fav' ? T('Favorites') : (l.id === 'watch' && l.name === 'Watchlist' ? T('Watchlist') : l.name));
+
 // ---------------------------------------------------------------- navigation memory
 // Going Back puts focus and scroll positions where they were (the hash is the key).
 const navMemory = new Map();
@@ -187,6 +284,7 @@ function restoreIn(root, memo) {
   }
 }
 function setPage(name, html) {
+  if (name !== 'home' && name !== 'detail') setAmbientBg('');
   view.dataset.page = name;
   view.innerHTML = html;
 }
@@ -197,83 +295,190 @@ const YEAR = new Date().getFullYear();
 
 const stars = r => {
   const n = Math.round((Number(r) || 0) / 2);
-  return r ? `<span class="stars" aria-label="${esc(t('Rated {rating} of 10', { rating: Number(r) || r }))}">${'★'.repeat(n)}<i>${'★'.repeat(5 - n)}</i></span> ${esc(r)}` : '';
+  return r ? `<span class="stars" aria-label="${esc(T('Rated {rating} of 10', { rating: r }))}">${'★'.repeat(n)}<i>${'★'.repeat(5 - n)}</i></span> ${esc(r)}` : '';
 };
-const runtimeText = r => { const n = /^(\d+)( min)?$/.exec(String(r ?? '')); return n ? t('{runtime} min', { runtime: Number(n[1]) }) : r || ''; };
-const metaLine = m => [stars(m.rating), m.year && esc(m.year), runtimeText(m.runtime) && esc(runtimeText(m.runtime)), (m.genres || []).slice(0, 3).map(g => esc(t(g))).join(' · ')]
-  .filter(Boolean).map(x => `<span>${x}</span>`).join('');
+const runtimeText = r => (r && /^\d+$/.test(String(r)) ? `${r} ${T('min')}` : r || '');
+const metaLine = m => [
+  stars(m.rating),
+  m.year && `<span class="meta-pill">${esc(m.year)}</span>`,
+  runtimeText(m.runtime) && `<span class="meta-pill">${esc(runtimeText(m.runtime))}</span>`,
+  (m.genres || []).slice(0, 3).map(g => esc(T(g))).join(' · '),
+].filter(Boolean).map(x => `<span>${x}</span>`).join('');
 const titleHref = (m, videoId) => `#/title/${m.type}/${encodeURIComponent(m.id)}${videoId ? '/' + encodeURIComponent(videoId) : ''}`;
 
-// A shelf is { title, load() → items, href }. list: 'top' (popular) or 'year' (new this year).
+// A shelf is { title, load() → items, href }. list: 'top' (popular), 'imdbRating' (top IMDb), or 'year'.
 const cinemeta = (title, type, { list = 'top', genre = '' } = {}) => ({
   title,
   load: () => getJSON(`/api/catalog?type=${type}&list=${list}&genre=${encodeURIComponent(genre)}`),
   href: `#/browse/${type}/${list}/${encodeURIComponent(genre)}`,
 });
 
-const genreShelves = (type, genres) => genres.map(g => cinemeta(t(g), type, { genre: g }));
+const genreShelves = (type, genres) => genres.map(g => cinemeta(T(g), type, { genre: g }));
 const SHELVES = {
-  home: [
-    cinemeta(t('Popular movies'), 'movie'),
-    cinemeta(t('Popular series'), 'series'),
-    cinemeta(t('New movies of {year}', { year: YEAR }), 'movie', { list: 'year' }),
-    cinemeta(t('New series of {year}', { year: YEAR }), 'series', { list: 'year' }),
-    cinemeta(t('Action'), 'movie', { genre: 'Action' }),
-    cinemeta(t('Crime series'), 'series', { genre: 'Crime' }),
-    cinemeta(t('Comedy'), 'movie', { genre: 'Comedy' }),
-    cinemeta(t('Sci-Fi'), 'movie', { genre: 'Sci-Fi' }),
-    cinemeta(t('Animation'), 'movie', { genre: 'Animation' }),
+  home: () => [
+    cinemeta(T('Popular movies'), 'movie'),
+    cinemeta(T('Popular series'), 'series'),
+    cinemeta(T('Top rated movies (IMDb)'), 'movie', { list: 'imdbRating' }),
+    cinemeta(T('Top rated series (IMDb)'), 'series', { list: 'imdbRating' }),
+    cinemeta(T('New movies of {year}', { year: YEAR }), 'movie', { list: 'year' }),
+    cinemeta(T('New series of {year}', { year: YEAR }), 'series', { list: 'year' }),
+    cinemeta(T('Action'), 'movie', { genre: 'Action' }),
+    cinemeta(T('Crime series'), 'series', { genre: 'Crime' }),
+    cinemeta(T('Comedy'), 'movie', { genre: 'Comedy' }),
+    cinemeta(T('Sci-Fi'), 'movie', { genre: 'Sci-Fi' }),
+    cinemeta(T('Animation'), 'movie', { genre: 'Animation' }),
   ],
-  movie: [
-    cinemeta(t('Popular'), 'movie'), cinemeta(t('New in {year}', { year: YEAR }), 'movie', { list: 'year' }),
+  movie: () => [
+    cinemeta(T('Popular'), 'movie'),
+    cinemeta(T('Top rated (IMDb)'), 'movie', { list: 'imdbRating' }),
+    cinemeta(T('New in {year}', { year: YEAR }), 'movie', { list: 'year' }),
     ...genreShelves('movie', ['Action', 'Comedy', 'Drama', 'Thriller', 'Sci-Fi', 'Horror', 'Romance', 'Animation', 'Documentary']),
   ],
-  series: [
-    cinemeta(t('Popular'), 'series'), cinemeta(t('New in {year}', { year: YEAR }), 'series', { list: 'year' }),
+  series: () => [
+    cinemeta(T('Popular'), 'series'),
+    cinemeta(T('Top rated (IMDb)'), 'series', { list: 'imdbRating' }),
+    cinemeta(T('New in {year}', { year: YEAR }), 'series', { list: 'year' }),
     ...genreShelves('series', ['Drama', 'Crime', 'Comedy', 'Sci-Fi', 'Thriller', 'Mystery', 'Animation', 'Documentary']),
   ],
 };
 
 function setTab(tab) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
+  document.querySelectorAll('.tab, .side-btn[data-tab], #donateBtn').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
 }
 
-// Landscape tile (rows). `key` lets focus/hover update the hero banner.
+// Portrait shelf card. `key` lets focus/hover update the hero banner.
 const heroItems = new Map();
+function rememberHeroItem(key, m) {
+  heroItems.set(key, m);
+  if (heroItems.size > 400) heroItems.delete(heroItems.keys().next().value);
+}
 function tile(m, prog) {
   const key = `${m.type}:${m.id}`;
-  heroItems.set(key, m);
+  rememberHeroItem(key, m);
   const pct = prog?.dur ? Math.min(100, (prog.pos / prog.dur) * 100) : 0;
-  const img = m.background || m.poster;
+  const img = m.poster || m.background;
+  const sub = prog?.season ? `S${prog.season} · E${prog.episode}` : (m.year || '');
   return `<a class="tile focusable" tabindex="0" href="${titleHref(m, prog?.videoId)}" data-key="${esc(key)}">
-    <div class="tile-art">${img ? lazyImg(img) : ''}</div>
-    <div class="tile-cap"><span>${esc(m.name)}</span>${prog?.season ? `<small>S${prog.season} · E${prog.episode}</small>` : ''}</div>
-    ${favMark(m)}
-    ${pct ? `<div class="tile-prog"><i style="width:${pct}%"></i></div>` : ''}
+    <div class="tile-art">${img ? lazyImg(img) : ''}${ratingBadge(m)}${favMark(m)}${pct ? `<div class="tile-prog"><i style="width:${pct}%"></i></div>` : ''}</div>
+    <div class="tile-cap"><span>${esc(m.name)}</span>${sub ? `<small>${esc(sub)}</small>` : ''}</div>
   </a>`;
 }
 // Images fade in when they arrive instead of popping in.
 const lazyImg = src => `<img class="fade" src="${esc(src)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('in')" onerror="this.remove()">`;
-const favMark = m => (library.isFav(m) ? `<span class="fav-mark" title="${esc(t('Favorite'))}">${ICON.heart}</span>` : '');
+const favMark = m => (library.isFav(m) ? `<span class="fav-mark" title="${esc(T('Favorite'))}">${ICON.heart}</span>` : '');
+const ratingBadge = m => (m.rating ? `<span class="card-rating" aria-label="IMDb ${esc(m.rating)}">★ ${esc(m.rating)}</span>` : '');
 
 // Portrait poster (grids).
 function poster(m) {
-  heroItems.set(`${m.type}:${m.id}`, m);
-  return `<a class="poster-card focusable" tabindex="0" href="${titleHref(m)}">
-    <div class="poster-art">${m.poster ? lazyImg(m.poster) : ''}${favMark(m)}</div>
+  const key = `${m.type}:${m.id}`;
+  rememberHeroItem(key, m);
+  return `<a class="poster-card focusable" tabindex="0" href="${titleHref(m)}" data-key="${esc(key)}">
+    <div class="poster-art">${m.poster ? lazyImg(m.poster) : ''}${ratingBadge(m)}${favMark(m)}</div>
     <div class="poster-name">${esc(m.name)}</div>
-    <div class="poster-sub">${esc(m.year || '')}${m.rating ? ` · ★ ${esc(m.rating)}` : ''}</div>
+    <div class="poster-sub">${esc(m.year || '')}</div>
   </a>`;
 }
 const skeletonRow = n => Array.from({ length: n }, () => '<div class="tile skeleton"></div>').join('');
-const skeletonGrid = n => `<div class="grid">${Array.from({ length: n }, () => '<div class="poster-art skeleton"></div>').join('')}</div>`;
+const skeletonGrid = n => `<div class="grid skeleton-grid">${Array.from({ length: n }, () => '<div class="poster-art skeleton"></div>').join('')}</div>`;
+
+// ---- shared sorting helpers (Browse, Search, My List)
+const parseYear = y => {
+  const m = String(y || '').match(/\d{4}/);
+  return m ? Number(m[0]) : 0;
+};
+const SORT_LABELS = {
+  default: 'Popular',
+  added: 'Recently added',
+  'rating-desc': 'IMDb ★',
+  'year-desc': 'Year ↓',
+  'year-asc': 'Year ↑',
+  'name-asc': 'A–Z',
+  'name-desc': 'Z–A',
+};
+const sortLabel = m => T(SORT_LABELS[m] || m);
+function sortItems(items, mode, defaultOrderMap) {
+  const list = [...items];
+  const cmpName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
+  if (mode === 'added') return list.sort((a, b) => (b.added || 0) - (a.added || 0));
+  if (mode === 'rating-desc') return list.sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0) || cmpName(a, b));
+  if (mode === 'year-desc') return list.sort((a, b) => (parseYear(b.year) || 0) - (parseYear(a.year) || 0) || cmpName(a, b));
+  if (mode === 'year-asc') return list.sort((a, b) => (parseYear(a.year) || 9999) - (parseYear(b.year) || 9999) || cmpName(a, b));
+  if (mode === 'name-asc') return list.sort(cmpName);
+  if (mode === 'name-desc') return list.sort((a, b) => cmpName(b, a));
+  if (defaultOrderMap) return list.sort((a, b) => (defaultOrderMap.get(`${a.type}:${a.id}`) ?? 0) - (defaultOrderMap.get(`${b.type}:${b.id}`) ?? 0));
+  return list;
+}
+function sortBarHtml(modes, active, label = 'Sort') {
+  return `<div class="sort-bar" role="group" aria-label="${esc(T(label))}">
+    <span class="sort-label">${esc(T(label))}:</span>
+    ${modes.map(m => `<button type="button" class="sort-chip focusable ${m === active ? 'active' : ''}" data-sort="${m}" aria-pressed="${m === active}">${esc(T(SORT_LABELS[m] || m))}</button>`).join('')}
+  </div>`;
+}
+const REDUCED_MOTION = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+function reorderDomNodes(container, orderedKeys, modeLabel) {
+  if (!container) return;
+  const byKey = new Map();
+  for (const el of container.children) {
+    if (el.dataset?.key) byKey.set(el.dataset.key, el);
+  }
+  const orderedNodes = orderedKeys.map(k => byKey.get(k)).filter(Boolean);
+  if (!orderedNodes.length) return;
+  const move = Object.hasOwn(Element.prototype, 'moveBefore')
+    ? n => container.moveBefore(n, null)
+    : n => container.append(n);
+  const apply = () => { for (const n of orderedNodes) move(n); };
+  const canAnimate = !REDUCED_MOTION() && orderedNodes.length <= 240;
+  if (canAnimate && container.startViewTransition) {
+    container.classList.add('vt-active');
+    const vt = container.startViewTransition(apply);
+    vt.finished.finally(() => container.classList.remove('vt-active'));
+  } else if (canAnimate && document.startViewTransition) {
+    container.classList.add('vt-active');
+    const vt = document.startViewTransition(apply);
+    vt.finished.finally(() => container.classList.remove('vt-active'));
+  } else {
+    apply();
+  }
+  const status = $('#sortStatus');
+  if (status && modeLabel) status.textContent = T('Sorted by {label}, {count} items', { label: modeLabel, count: orderedNodes.length });
+}
+
+// ---- full-page blurred ambient backdrop (behind hero + entire scrolled view)
+let ambientLayer = 0, ambientSrc = '';
+function setAmbientBg(src) {
+  const wrap = $('#ambientBg');
+  if (!wrap) return;
+  const clean = src || '';
+  if (clean === ambientSrc) return;
+  ambientSrc = clean;
+  const imgs = wrap.querySelectorAll('img');
+  if (!clean) {
+    wrap.classList.remove('on');
+    imgs.forEach(img => { img.classList.remove('on'); img.removeAttribute('src'); });
+    return;
+  }
+  ambientLayer ^= 1;
+  const next = imgs[ambientLayer], prev = imgs[ambientLayer ^ 1];
+  const show = () => {
+    if (ambientSrc !== clean) return;
+    wrap.classList.add('on');
+    next.classList.add('on');
+    prev.classList.remove('on');
+  };
+  next.onload = show;
+  next.onerror = () => { if (ambientSrc === clean && !prev.classList.contains('on')) wrap.classList.remove('on'); };
+  next.src = clean;
+  if (next.complete && next.naturalWidth) show();
+}
 
 // ---- hero banner (crossfades between two layers)
-let heroLayer = 0, heroTimer, heroKey;
+let heroLayer = 0, heroTimer, heroKey, heroList = [], heroIdx = 0;
 function setHero(m, immediate) {
   const hero = $('#hero');
   if (!hero || !m) return;
   const key = `${m.type}:${m.id}`;
+  const idx = heroList.findIndex(x => `${x.type}:${x.id}` === key);
+  if (idx >= 0) heroIdx = idx;
   if (key === heroKey) return;
   clearTimeout(heroTimer);
   heroTimer = setTimeout(() => {
@@ -283,20 +488,41 @@ function setHero(m, immediate) {
     const next = layers[heroLayer], prev = layers[heroLayer ^ 1];
     const src = m.background || m.poster || '';
     const show = () => { next.classList.add('on'); prev.classList.remove('on'); };
+    next.fetchPriority = 'high';
     if (src) { next.onload = show; next.onerror = show; next.src = src; } else { next.removeAttribute('src'); show(); }
+    setAmbientBg(src);
     const info = hero.querySelector('.hero-info');
     info.classList.remove('in');
-    void info.offsetWidth; // restart the fade-in animation
+    void info.offsetWidth;
+    const fav = library.isFav(m);
+    const eyebrow = m.pos ? T('Continue Watching') : (m.type === 'series' ? T('Featured Series') : T('Featured Movie'));
     info.innerHTML = `
+      <div class="hero-eyebrow"><i></i>${esc(eyebrow)}${m.rating ? ` · ★ ${esc(m.rating)}` : ''}</div>
       ${m.logo ? `<img class="hero-logo" src="${esc(m.logo)}" alt="${esc(m.name)}" onerror="this.outerHTML='<h1>'+this.alt.replace(/</g,'&lt;')+'</h1>'">` : `<h1>${esc(m.name)}</h1>`}
       <div class="meta-line">${metaLine(m)}</div>
-      <p class="hero-desc">${esc(m.description || '')}</p>`;
+      <p class="hero-desc">${esc(m.description || '')}</p>
+      <div class="hero-cta">
+        <a class="watch-btn focusable" href="${titleHref(m, m.videoId)}">${ICON.play}<span>${m.pos ? T('Resume') : T('Watch Now')}</span></a>
+        <button type="button" class="hero-square focusable ${fav ? 'on' : ''}" id="heroFav" aria-label="${fav ? T('Remove from Favorites') : T('Add to Favorites')}" title="${fav ? T('Favorited') : T('Add to Favorites')}">${fav ? ICON.check : ICON.plus}</button>
+      </div>`;
     info.classList.add('in');
-  }, immediate ? 0 : 140);
+    const favBtn = $('#heroFav');
+    if (favBtn) favBtn.onclick = () => {
+      const on = library.toggle('fav', m);
+      favBtn.classList.toggle('on', on);
+      favBtn.innerHTML = on ? ICON.check : ICON.plus;
+      toast(on ? T('Added to Favorites') : T('Removed from Favorites'), 1800);
+      syncTvHomeChannels();
+    };
+  }, immediate ? 0 : 120);
 }
-const heroMarkup = `<section class="hero" id="hero" aria-live="polite">
+const heroMarkup = () => `<section class="hero" id="hero" aria-live="polite">
     <img class="hero-bg" alt=""><img class="hero-bg" alt="">
     <div class="hero-info"></div>
+    <div class="hero-pager">
+      <button type="button" class="focusable" id="heroPrev" aria-label="${esc(T('Previous featured title'))}">${ICON.chevLeft}</button>
+      <button type="button" class="focusable" id="heroNext" aria-label="${esc(T('Next featured title'))}">${ICON.chevRight}</button>
+    </div>
   </section>`;
 
 // Resting on a title for a moment fetches its page (and a movie's sources) ahead of the click.
@@ -322,7 +548,7 @@ function bindHero(root) {
   root.addEventListener('mouseover', pick);
 }
 
-const seeAllTile = (href, title) => `<a class="tile more-tile focusable" tabindex="0" href="${href}"><span>${t('See all')}<br>${esc(title)}</span></a>`;
+const seeAllTile = (href, title) => `<a class="tile more-tile focusable" tabindex="0" href="${href}"><span>${T('See all')}<br>${esc(title)}</span></a>`;
 
 // ---- shelves page: hero banner + rows (Home / Movies / Series)
 async function shelves(tab) {
@@ -332,20 +558,28 @@ async function shelves(tab) {
   if (memo) memo.focused = false;
   const cont = tab === 'home' ? Object.values(progress.all()).sort((a, b) => b.updated - a.updated).slice(0, 20) : [];
   const mine = tab === 'home' ? library.lists().filter(l => l.items.length) : [];
-  const list = SHELVES[tab];
-  setPage('shelves', `<div class="browse">${heroMarkup}
+  const list = SHELVES[tab]();
+  setPage('shelves', `<div class="browse">${heroMarkup()}
     <div class="rows" id="rows">
-      ${cont.length ? `<section class="shelf" data-s="cont"><h2>${t('Continue watching')}</h2><div class="row">${cont.map(p => tile(p, p)).join('')}</div></section>` : ''}
-      ${mine.map(l => `<section class="shelf" data-s="lib:${esc(l.id)}"><h2>${esc(t(l.name))} <a class="see-all" href="#/library/${esc(l.id)}" tabindex="-1">${t('See all ›')}</a></h2>
-        <div class="row">${l.items.slice(0, 24).map(m => tile(m)).join('')}${l.items.length > 24 ? seeAllTile(`#/library/${esc(l.id)}`, t(l.name)) : ''}</div></section>`).join('')}
-      ${list.map((s, i) => `<section class="shelf" data-s="cat:${i}" data-i="${i}"><h2>${esc(s.title)} <a class="see-all" href="${s.href}" tabindex="-1">${t('See all ›')}</a></h2>
+      ${cont.length ? `<section class="shelf" data-s="cont"><h2>${T('Continue watching')}</h2><div class="row">${cont.map(p => tile(p, p)).join('')}</div></section>` : ''}
+      ${mine.map(l => `<section class="shelf" data-s="lib:${esc(l.id)}"><h2>${esc(listLabel(l))} <a class="see-all" href="#/library/${esc(l.id)}" tabindex="-1">${T('See all')} ›</a></h2>
+        <div class="row">${l.items.slice(0, 24).map(m => tile(m)).join('')}${l.items.length > 24 ? seeAllTile(`#/library/${esc(l.id)}`, listLabel(l)) : ''}</div></section>`).join('')}
+      ${list.map((s, i) => `<section class="shelf" data-s="cat:${i}" data-i="${i}"><h2>${esc(s.title)} <a class="see-all" href="${s.href}" tabindex="-1">${T('See all')} ›</a></h2>
         <div class="row">${skeletonRow(8)}</div></section>`).join('')}
     </div></div>`);
   const rows = $('#rows');
   bindHero(rows);
+  heroList = [...cont, ...(mine[0]?.items || [])].slice(0, 16);
   const first = cont[0] || mine[0]?.items[0];
   if (first) setHero(first, true);
   if (memo) { jump(rows, memo.rowsY); scrollTo(0, memo.y); restoreIn(rows, memo); }
+  const stepHero = delta => {
+    if (!heroList.length) return;
+    heroIdx = (heroIdx + delta + heroList.length) % heroList.length;
+    setHero(heroList[heroIdx], true);
+  };
+  if ($('#heroPrev')) $('#heroPrev').onclick = () => stepHero(-1);
+  if ($('#heroNext')) $('#heroNext').onclick = () => stepHero(1);
 
   // Shelves load as they come near the screen: the first rows are not slowed down by the rest.
   let heroSet = !!first;
@@ -356,8 +590,13 @@ async function shelves(tab) {
       if (!row.isConnected) return;
       if (!items.length) return row.closest('.shelf').remove();
       row.innerHTML = items.map(m => tile(m)).join('') + seeAllTile(list[i].href, list[i].title);
+      if (i === 0) {
+        if (!heroList.length) heroList = items.slice(0, 12);
+        if (tab === 'home') syncTvHomeChannels(items);
+      }
       if (!heroSet) { heroSet = true; setHero(items[0], true); }
-      restoreIn(row.closest('.shelf'), memo);
+      if (memo) restoreIn(row.closest('.shelf'), memo);
+      else if (i === 0 && document.activeElement === document.body) row.querySelector('.tile')?.focus({ preventScroll: true });
     } catch {
       if (row.isConnected) row.closest('.shelf').remove();
     }
@@ -373,34 +612,353 @@ async function shelves(tab) {
   rows.querySelectorAll('.shelf[data-i]').forEach(s => io.observe(s));
 }
 
+// ---- Donate: the two official ways to support the project
+function donatePage() {
+  setTab('donate');
+  const rial = { href: 'https://reymit.ir/moyplays', label: 'reymit.ir/moyplays' };
+  const crypto = { href: 'https://donatr.ee/moy', label: 'donatr.ee/moy' };
+  const cardIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M2.5 10h19M6 15h4"/></svg>';
+  const heart = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3s-7.3-4.5-9.4-8.9C1.1 8.2 3.1 4.6 6.7 4.6c2.2 0 3.9 1.2 5.3 3.1 1.4-1.9 3.1-3.1 5.3-3.1 3.6 0 5.6 3.6 4.1 6.8-2.1 4.4-9.4 8.9-9.4 8.9z"/></svg>';
+  const arrow = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>';
+  const check = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+
+  setPage('donate', `<div class="page donate-page">
+    <section class="donate-hero">
+      <span class="donate-kicker">${pick('♥ Support the project', '♥ حمایت از پروژه')}</span>
+      <div class="donate-mark">${heart}</div>
+      <h1 class="donate-title">${pick('Support CineMoy', 'از CineMoy حمایت کنید')}</h1>
+      <p class="donate-lead">${pick(
+        'CineMoy is free, ad-free and built with love for movie nights. If it makes your evenings better, you can support its development with a donation — every contribution helps keep the project alive.',
+        'CineMoy رایگان و بدون تبلیغات است و با عشق برای شب‌های فیلم ساخته شده. اگر شب‌هایتان را بهتر می‌کند، می‌توانید با یک دونیت از توسعه‌اش حمایت کنید — هر کمکی پروژه را زنده نگه می‌دارد.',
+      )}</p>
+      <div class="donate-pills">
+        <span>${check}${pick('Free to use', 'رایگان برای استفاده')}</span>
+        <span>${check}${pick('No ads. No subscriptions. Just movies.', 'بدون تبلیغ. بدون اشتراک. فقط فیلم.')}</span>
+        <span>${check}${pick('With Farsi subtitles', 'با زیرنویس فارسی')}</span>
+      </div>
+    </section>
+
+    <div class="donate-grid">
+      <article class="donate-card rial">
+        <div class="donate-card-top">
+          <span class="donate-tag">${pick('Iran · Rial', 'ایران · ریالی')}</span>
+          <span class="donate-icon">${cardIcon}</span>
+        </div>
+        <h2>${pick('Rial donation', 'دونیت ریالی')}</h2>
+        <a class="donate-url" href="${rial.href}" target="_blank" rel="noopener"><span>${rial.label}</span>${arrow}</a>
+        <p>${pick('For viewers in Iran — quick and easy payment in Rials.', 'برای کاربران داخل ایران — پرداخت سریع و آسان با ریال.')}</p>
+        <div class="donate-actions">
+          <a class="donate-btn" href="${rial.href}" target="_blank" rel="noopener">${heart}<span>${pick('Donate in Rials', 'حمایت با ریال')}</span></a>
+          <button type="button" class="donate-copy focusable" data-copy="${rial.href}">${ICON.copy}<span>${pick('Copy link', 'کپی لینک')}</span></button>
+        </div>
+      </article>
+
+      <article class="donate-card crypto">
+        <div class="donate-card-top">
+          <span class="donate-tag">${pick('Worldwide · Crypto', 'جهانی · کریپتو')}</span>
+          <span class="donate-icon btc">₿</span>
+        </div>
+        <h2>${pick('Crypto donation', 'دونیت کریپتویی')}</h2>
+        <a class="donate-url" href="${crypto.href}" target="_blank" rel="noopener"><span>${crypto.label}</span>${arrow}</a>
+        <p>${pick('For everyone, everywhere — support with Bitcoin and other cryptocurrencies.', 'برای همه‌جای دنیا — حمایت با بیت‌کوین و ارزهای دیجیتال دیگر.')}</p>
+        <div class="donate-actions">
+          <a class="donate-btn" href="${crypto.href}" target="_blank" rel="noopener"><span class="btc">₿</span><span>${pick('Donate with crypto', 'حمایت با کریپتو')}</span></a>
+          <button type="button" class="donate-copy focusable" data-copy="${crypto.href}">${ICON.copy}<span>${pick('Copy link', 'کپی لینک')}</span></button>
+        </div>
+      </article>
+    </div>
+
+    <footer class="donate-note">
+      <span class="donate-note-icon">${heart}</span>
+      <div>
+        <strong>${pick('Thank you for supporting CineMoy', 'ممنون که از CineMoy حمایت می‌کنید')}</strong>
+        <p>${pick('Every donation goes toward development time, servers and subtitle sources. Thank you for watching.', 'هر دونیت صرف زمان توسعه، سرورها و منابع زیرنویس می‌شود. ممنون که CineMoy را تماشا می‌کنید.')}</p>
+      </div>
+    </footer>
+  </div>`);
+  view.querySelectorAll('[data-copy]').forEach(btn => btn.onclick = () => copyText(btn.dataset.copy));
+}
+
 // ---- grid page ("See all")
+const GRID_SORT_MODES = ['default', 'rating-desc', 'year-desc', 'year-asc', 'name-asc', 'name-desc'];
 async function browse(type, list, genre) {
   setTab(type);
-  const title = list === 'year'
-    ? (type === 'movie' ? t('New movies of {year}', { year: genre || YEAR }) : t('New series of {year}', { year: genre || YEAR }))
-    : genre
-      ? (type === 'movie' ? t('{genre} movies', { genre: t(genre) }) : t('{genre} series', { genre: t(genre) }))
-      : (type === 'movie' ? t('Popular movies') : t('Popular series'));
+  const kind = type === 'movie' ? T('Movies') : T('Series');
+  const year = genre || YEAR;
+  let title;
+  if (list === 'year') title = T(type === 'movie' ? 'New movies of {year}' : 'New series of {year}', { year });
+  else if (list === 'imdbRating') title = (genre ? `${T(genre)} — ` : '') + T(type === 'movie' ? 'Top rated movies (IMDb)' : 'Top rated series (IMDb)');
+  else if (isFa()) title = `${genre ? T(genre) : T('Popular')} — ${kind}`;
+  else title = `${genre || 'Popular'} ${type === 'movie' ? 'movies' : 'series'}`;
   const memo = navMemory.get(hashKey());
   if (memo) memo.focused = false;
-  setPage('browse', `<div class="page"><h1 class="page-title">${esc(title)}</h1><div id="grid">${skeletonGrid(18)}</div></div>`);
+  let sort = GRID_SORT_MODES.includes(store.get('gridSort', 'default')) ? store.get('gridSort', 'default') : 'default';
+  setPage('browse', `<div class="page">
+    <div class="page-head"><h1 class="page-title">${esc(title)}</h1>${sortBarHtml(GRID_SORT_MODES, sort)}</div>
+    <p id="sortStatus" role="status" class="visually-hidden"></p>
+    <div id="grid">${skeletonGrid(18)}</div></div>`);
   let items = [];
-  const load = async () => {
-    const more = await cachedJSON(`/api/catalog?type=${type}&list=${list}&genre=${encodeURIComponent(genre)}&skip=${items.length}`);
-    items = items.concat(more.filter(m => !items.some(i => i.id === m.id)));
-    $('#grid').innerHTML = `<div class="grid">${items.map(poster).join('')}</div>
-      ${more.length ? `<button class="pill more focusable" id="moreBtn">${t('Load more')}</button>` : ''}`;
+  let fetchedCount = 0;
+  let loadToken = 0;
+  const defaultOrder = new Map();
+
+  const currentList = () => (sort === 'rating-desc' && list === 'top' ? 'imdbRating' : list);
+
+  const load = async (token = loadToken) => {
+    const more = await cachedJSON(`/api/catalog?type=${type}&list=${currentList()}&genre=${encodeURIComponent(genre)}&skip=${fetchedCount}`);
+    if (token !== loadToken) return 0;
+    fetchedCount += more.length;
+    const fresh = more.filter(m => !items.some(i => i.id === m.id));
+    fresh.forEach(m => defaultOrder.set(`${m.type}:${m.id}`, defaultOrder.size));
+    items = items.concat(fresh);
+    const gridWrap = $('#grid');
+    if (!gridWrap) return 0;
+    let gridEl = gridWrap.querySelector('.grid:not(.skeleton-grid)');
+    if (!gridEl) {
+      const sorted = sortItems(items, sort, defaultOrder);
+      gridWrap.innerHTML = `<div class="grid">${sorted.map(poster).join('')}</div>
+        ${more.length ? `<button class="pill more focusable" id="moreBtn">${T('Load more')}</button>` : ''}`;
+    } else {
+      const sorted = sortItems(items, sort, defaultOrder);
+      const existing = new Set([...gridEl.children].map(c => c.dataset.key));
+      const frag = document.createRange().createContextualFragment(fresh.filter(m => !existing.has(`${m.type}:${m.id}`)).map(poster).join(''));
+      gridEl.append(frag);
+      reorderDomNodes(gridEl, sorted.map(m => `${m.type}:${m.id}`), sortLabel(sort));
+      let btn = $('#moreBtn');
+      if (more.length && !btn) gridWrap.insertAdjacentHTML('beforeend', `<button class="pill more focusable" id="moreBtn">${T('Load more')}</button>`);
+      else if (!more.length && btn) btn.remove();
+    }
     const btn = $('#moreBtn');
-    if (btn) btn.onclick = () => { const n = items.length; load().then(() => $('#grid .grid').children[n]?.focus()); };
+    if (btn) btn.onclick = () => { const firstNew = fresh[0]; load(loadToken).then(() => (firstNew && gridWrap.querySelector(`[data-key="${CSS.escape(`${firstNew.type}:${firstNew.id}`)}"]`) || gridWrap.querySelector('.poster-card'))?.focus()); };
     return more.length;
   };
+
+  const reloadSorted = async (targetCount = 0) => {
+    const token = ++loadToken;
+    items = [];
+    fetchedCount = 0;
+    defaultOrder.clear();
+    const gridWrap = $('#grid');
+    if (gridWrap) gridWrap.innerHTML = skeletonGrid(18);
+    // Non-default sorts fetch a second page upfront so Year/A-Z reflect the deep catalog from scratch.
+    const want = targetCount || (sort === 'default' ? 1 : 90);
+    for (let n = await load(token); token === loadToken && n && items.length < want;) {
+      n = await load(token);
+    }
+  };
+
+  view.querySelectorAll('.sort-chip').forEach(btn => btn.onclick = () => {
+    sort = btn.dataset.sort;
+    store.set('gridSort', sort);
+    view.querySelectorAll('.sort-chip').forEach(b => {
+      const on = b === btn;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on);
+    });
+    btn.focus();
+    reloadSorted().catch(e => {
+      if ($('#grid')) $('#grid').innerHTML = `<div class="error">${esc(T('Could not load: {error}', { error: e.message }))}</div>`;
+    });
+  });
+
   try {
-    // Coming back: load as many pages as were open, then return to the same spot.
-    for (let n = await load(); memo && n && items.length < memo.count;) n = await load();
+    // Coming back: reload as many pages as were open, then return to the same spot.
+    await reloadSorted(memo ? memo.count : 0);
     if (memo && $('#grid')?.isConnected) { scrollTo(0, memo.y); restoreIn(view, memo); }
   } catch (e) {
-    if ($('#grid')) $('#grid').innerHTML = `<div class="error">${t('Could not load: {error}', { error: esc(e.message) })}</div>`;
+    if ($('#grid')) $('#grid').innerHTML = `<div class="error">${esc(T('Could not load: {error}', { error: e.message }))}</div>`;
   }
+}
+
+const DISCOVER_GENRES = ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'History', 'Horror', 'Music', 'Mystery', 'Romance', 'Sci-Fi', 'Thriller', 'War', 'Western'];
+async function discoverPage() {
+  setTab('discover');
+  const memo = navMemory.get(hashKey());
+  if (memo) memo.focused = false;
+  const saved = store.get('discover', {});
+  const state = {
+    type: saved.type === 'series' ? 'series' : 'movie',
+    genre: typeof saved.genre === 'string' ? saved.genre : '',
+    year: /^\d{4}$/.test(String(saved.year || '')) ? String(saved.year) : '',
+    sort: GRID_SORT_MODES.includes(saved.sort) ? saved.sort : 'default',
+  };
+  const saveState = () => store.set('discover', state);
+
+  const quickYears = ['', String(YEAR), String(YEAR - 1), String(YEAR - 2), String(YEAR - 3), String(YEAR - 4), '2020', '2015', '2010', '2000'];
+  const allYears = Array.from({ length: YEAR - 1919 }, (_, i) => String(YEAR - i));
+
+  setPage('discover', `<div class="page">
+    <div class="page-head">
+      <h1 class="page-title">${T('Discover')}</h1>
+      ${sortBarHtml(GRID_SORT_MODES, state.sort)}
+    </div>
+    <p id="sortStatus" role="status" class="visually-hidden"></p>
+    <div class="discover-panel" id="discPanel">
+      <div class="filter-row">
+        <span class="sort-label">${T('Type')}</span>
+        <div class="filter-chips" id="discType">
+          <button type="button" class="chip focusable ${state.type === 'movie' ? 'active' : ''}" data-type="movie">${T('Movies')}</button>
+          <button type="button" class="chip focusable ${state.type === 'series' ? 'active' : ''}" data-type="series">${T('Series')}</button>
+        </div>
+      </div>
+      <div class="filter-row">
+        <span class="sort-label">${T('Genre')}</span>
+        <div class="filter-chips" id="discGenre">
+          <button type="button" class="chip focusable ${state.genre === '' ? 'active' : ''}" data-genre="">${T('All')}</button>
+          ${DISCOVER_GENRES.map(g => `<button type="button" class="chip focusable ${state.genre === g ? 'active' : ''}" data-genre="${esc(g)}">${esc(T(g))}</button>`).join('')}
+        </div>
+      </div>
+      <div class="filter-row">
+        <span class="sort-label">${T('Year')}</span>
+        <div class="filter-chips" id="discYear">
+          ${quickYears.map(y => `<button type="button" class="chip focusable ${state.year === y ? 'active' : ''}" data-year="${y}">${y || T('Any')}</button>`).join('')}
+          <select id="discYearSel" class="filter-select focusable" aria-label="${esc(T('Specific year'))}">
+            <option value="">${T('All years…')}</option>
+            ${allYears.map(y => `<option value="${y}" ${state.year === y ? 'selected' : ''}>${y}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+    </div>
+    <div id="discMeta" class="muted" style="font-size:.86rem;margin:-.4rem 0 1rem"></div>
+    <div id="grid">${skeletonGrid(18)}</div></div>`);
+
+  let items = [];
+  let fetchedCount = 0;
+  let hasMore = false;
+  let discToken = 0;
+  const defaultOrder = new Map();
+
+  const matchesGenre = (m, g) => !g || (Array.isArray(m.genres) && m.genres.some(x => String(x).toLowerCase() === g.toLowerCase()));
+
+  const fetchBatch = async (token, targetItems) => {
+    const startCount = items.length;
+    let pages = 0;
+    const maxPages = state.year && state.genre ? 4 : 1;
+    do {
+      const list = state.year ? 'year' : (state.sort === 'rating-desc' ? 'imdbRating' : 'top');
+      const catalogGenre = state.year ? state.year : state.genre;
+      const more = await cachedJSON(`/api/catalog?type=${state.type}&list=${list}&genre=${encodeURIComponent(catalogGenre)}&skip=${fetchedCount}`);
+      if (token !== discToken) return null;
+      fetchedCount += more.length;
+      hasMore = more.length > 0;
+      const filtered = state.year && state.genre ? more.filter(m => matchesGenre(m, state.genre)) : more;
+      for (const m of filtered) {
+        if (!items.some(i => i.id === m.id)) {
+          defaultOrder.set(`${m.type}:${m.id}`, defaultOrder.size);
+          items.push(m);
+        }
+      }
+      pages++;
+    } while (token === discToken && hasMore && items.length < targetItems && pages < maxPages);
+    return items.slice(startCount);
+  };
+
+  const renderGrid = (fresh = []) => {
+    const gridWrap = $('#grid');
+    if (!gridWrap) return;
+    const metaEl = $('#discMeta');
+    if (metaEl) {
+      const parts = [state.type === 'series' ? T('Series') : T('Movies'), state.genre ? T(state.genre) : T('All genres'), state.year || T('All years')];
+      metaEl.textContent = `${parts.join(' · ')} — ${T('{count} titles', { count: items.length })}${hasMore ? '+' : ''}`;
+    }
+    if (!items.length) {
+      gridWrap.innerHTML = `<div class="empty">${esc(T('No {type} found matching these filters.', { type: state.type === 'series' ? T('Series') : T('Movies') }))}${hasMore ? ' ' + esc(T('Try loading more or clearing a filter.')) : ''}</div>
+        ${hasMore ? `<button class="pill more focusable" id="moreBtn">${T('Search deeper')}</button>` : ''}`;
+    } else {
+      const sorted = sortItems(items, state.sort, defaultOrder);
+      let gridEl = gridWrap.querySelector('.grid:not(.skeleton-grid)');
+      if (!gridEl) {
+        gridWrap.innerHTML = `<div class="grid">${sorted.map(poster).join('')}</div>
+          ${hasMore ? `<button class="pill more focusable" id="moreBtn">${T('Load more')}</button>` : ''}`;
+      } else {
+        const existing = new Set([...gridEl.children].map(c => c.dataset.key));
+        const frag = document.createRange().createContextualFragment(fresh.filter(m => !existing.has(`${m.type}:${m.id}`)).map(poster).join(''));
+        gridEl.append(frag);
+        reorderDomNodes(gridEl, sorted.map(m => `${m.type}:${m.id}`), sortLabel(state.sort));
+        let btn = $('#moreBtn');
+        if (hasMore && !btn) gridWrap.insertAdjacentHTML('beforeend', `<button class="pill more focusable" id="moreBtn">${T('Load more')}</button>`);
+        else if (!hasMore && btn) btn.remove();
+      }
+    }
+    const btn = $('#moreBtn');
+    if (btn) btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = T('Loading…');
+      try {
+        const added = await fetchBatch(discToken, items.length + 24);
+        if (added === null) return;
+        renderGrid(added);
+        const firstNew = added[0];
+        (firstNew && gridWrap.querySelector(`[data-key="${CSS.escape(`${firstNew.type}:${firstNew.id}`)}"]`) || gridWrap.querySelector('.poster-card'))?.focus();
+      } catch (e) {
+        toast(T('Could not load more: {error}', { error: e.message }));
+      }
+    };
+  };
+
+  const reloadFromScratch = async (minItems = 0) => {
+    const token = ++discToken;
+    items = [];
+    fetchedCount = 0;
+    hasMore = false;
+    defaultOrder.clear();
+    const gridWrap = $('#grid');
+    if (gridWrap) gridWrap.innerHTML = skeletonGrid(18);
+    if ($('#discMeta')) $('#discMeta').textContent = T('Loading…');
+    const want = minItems || (state.sort === 'default' ? 1 : 90);
+    try {
+      const added = await fetchBatch(token, want);
+      if (added === null) return;
+      renderGrid(added);
+    } catch (e) {
+      if (token === discToken && $('#grid')) $('#grid').innerHTML = `<div class="error">${esc(T('Could not load: {error}', { error: e.message }))}</div>`;
+    }
+  };
+
+  const syncYearControls = () => {
+    $('#discYear').querySelectorAll('[data-year]').forEach(b => b.classList.toggle('active', b.dataset.year === state.year));
+    const sel = $('#discYearSel');
+    if (sel) sel.value = state.year;
+  };
+
+  $('#discType').querySelectorAll('[data-type]').forEach(b => b.onclick = () => {
+    state.type = b.dataset.type;
+    saveState();
+    $('#discType').querySelectorAll('[data-type]').forEach(x => x.classList.toggle('active', x === b));
+    reloadFromScratch();
+  });
+  $('#discGenre').querySelectorAll('[data-genre]').forEach(b => b.onclick = () => {
+    state.genre = b.dataset.genre;
+    saveState();
+    $('#discGenre').querySelectorAll('[data-genre]').forEach(x => x.classList.toggle('active', x === b));
+    reloadFromScratch();
+  });
+  $('#discYear').querySelectorAll('[data-year]').forEach(b => b.onclick = () => {
+    state.year = b.dataset.year;
+    saveState();
+    syncYearControls();
+    reloadFromScratch();
+  });
+  $('#discYearSel').onchange = e => {
+    state.year = e.target.value;
+    saveState();
+    syncYearControls();
+    reloadFromScratch();
+  };
+  view.querySelectorAll('.sort-chip').forEach(btn => btn.onclick = () => {
+    state.sort = btn.dataset.sort;
+    saveState();
+    view.querySelectorAll('.sort-chip').forEach(b => {
+      const on = b === btn;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on);
+    });
+    btn.focus();
+    reloadFromScratch();
+  });
+
+  await reloadFromScratch(memo ? memo.count : 0);
+  if (memo && $('#grid')?.isConnected) { scrollTo(0, memo.y); restoreIn(view, memo); }
 }
 
 let searchToken = 0, focusResults = false;
@@ -409,30 +967,48 @@ async function search(q) {
   const token = ++searchToken;
   const input = $('#searchInput');
   if (document.activeElement !== input) input.value = q; // don't fight the user's typing
+  updateSearchClear();
   const memo = navMemory.get(hashKey());
   if (memo) memo.focused = false;
+  let sort = GRID_SORT_MODES.includes(store.get('gridSort', 'default')) ? store.get('gridSort', 'default') : 'default';
   // While typing, the previous results stay up until the new ones arrive.
-  if (view.dataset.page !== 'search') setPage('search', `<div class="page"><h1 class="page-title">“${esc(q)}”</h1>${skeletonGrid(12)}</div>`);
+  if (view.dataset.page !== 'search') setPage('search', `<div class="page"><div class="page-head"><h1 class="page-title">“${esc(q)}”</h1></div>${skeletonGrid(12)}</div>`);
   try {
     const [movies, series] = await Promise.all(['movie', 'series'].map(t => cachedJSON(`/api/catalog?type=${t}&q=${encodeURIComponent(q)}`)));
     if (token !== searchToken || view.dataset.page !== 'search') return;
-    $('.page').innerHTML = `<h1 class="page-title">“${esc(q)}”</h1>
-      <h2>${t('Movies')}</h2>${movies.length ? `<div class="grid">${movies.map(poster).join('')}</div>` : `<div class="empty">${t('No movies found')}</div>`}
-      <h2>${t('Series')}</h2>${series.length ? `<div class="grid">${series.map(poster).join('')}</div>` : `<div class="empty">${t('No series found')}</div>`}`;
-    if (focusResults) { focusResults = false; $('.page .poster-card')?.focus(); }
+    const movieOrder = new Map(movies.map((m, i) => [`${m.type}:${m.id}`, i]));
+    const seriesOrder = new Map(series.map((m, i) => [`${m.type}:${m.id}`, i]));
+    const sortedMovies = sortItems(movies, sort, movieOrder);
+    const sortedSeries = sortItems(series, sort, seriesOrder);
+    $('.page').innerHTML = `
+      <div class="page-head">
+        <h1 class="page-title">“${esc(q)}”</h1>
+        ${(movies.length || series.length) ? sortBarHtml(GRID_SORT_MODES, sort) : ''}
+      </div>
+      <p id="sortStatus" role="status" class="visually-hidden"></p>
+      <h2>${T('Movies')}</h2>${sortedMovies.length ? `<div class="grid" id="searchMovies">${sortedMovies.map(poster).join('')}</div>` : `<div class="empty">${T('No movies found')}</div>`}
+      <h2>${T('Series')}</h2>${sortedSeries.length ? `<div class="grid" id="searchSeries">${sortedSeries.map(poster).join('')}</div>` : `<div class="empty">${T('No series found')}</div>`}`;
+    $('.page').querySelectorAll('.sort-chip').forEach(btn => btn.onclick = () => {
+      sort = btn.dataset.sort;
+      store.set('gridSort', sort);
+      $('.page').querySelectorAll('.sort-chip').forEach(b => {
+        const on = b === btn;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on);
+      });
+      if ($('#searchMovies')) reorderDomNodes($('#searchMovies'), sortItems(movies, sort, movieOrder).map(m => `${m.type}:${m.id}`), sortLabel(sort));
+      if ($('#searchSeries')) reorderDomNodes($('#searchSeries'), sortItems(series, sort, seriesOrder).map(m => `${m.type}:${m.id}`));
+      btn.focus();
+    });
+    if (focusResults) { focusResults = false; ($('.page .poster-card') || $('.page .sort-chip'))?.focus(); }
     else if (memo) { scrollTo(0, memo.y); restoreIn(view, memo); }
   } catch (e) {
-    if (token === searchToken && view.dataset.page === 'search') $('.page').innerHTML = `<div class="error">${t('Search failed: {error}', { error: esc(e.message) })}</div>`;
+    if (token === searchToken && view.dataset.page === 'search') $('.page').innerHTML = `<div class="error">${esc(T('Search failed: {error}', { error: e.message }))}</div>`;
   }
 }
 
 // ---- My List: Favorites + the user's watchlists
-const LIB_SORTS = {
-  added: [t('Recently added'), (a, b) => (b.added || 0) - (a.added || 0)],
-  name: [t('Title A–Z'), (a, b) => String(a.name).localeCompare(String(b.name))],
-  year: [t('Newest first'), (a, b) => (parseInt(b.year) || 0) - (parseInt(a.year) || 0)],
-  rating: [t('Top rated'), (a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0)],
-};
+const LIB_SORT_MODES = ['added', 'rating-desc', 'year-desc', 'year-asc', 'name-asc', 'name-desc'];
 
 function libraryPage(id) {
   setTab('library');
@@ -441,9 +1017,10 @@ function libraryPage(id) {
   let cur = library.get(id) || library.lists()[0];
   let editing = false;
   setPage('library', `<div class="page library">
-    <h1 class="page-title">${t('My List')}</h1>
+    <h1 class="page-title">${T('My List')}</h1>
     <div class="chips lib-tabs" id="libTabs" role="tablist"></div>
     <div class="lib-bar" id="libBar"></div>
+    <p id="sortStatus" role="status" class="visually-hidden"></p>
     <div id="libGrid"></div></div>`);
 
   const show = list => {
@@ -453,54 +1030,64 @@ function libraryPage(id) {
     render();
   };
   const render = (focus) => {
-    const sort = LIB_SORTS[store.get('libSort', 'added')] ? store.get('libSort', 'added') : 'added';
+    let sort = store.get('libSort', 'added');
+    if (!LIB_SORT_MODES.includes(sort)) sort = 'added';
     $('#libTabs').innerHTML = library.lists().map(l => `<button class="chip focusable ${l.id === cur.id ? 'active' : ''}" role="tab" aria-selected="${l.id === cur.id}" data-list="${esc(l.id)}">
-        ${l.id === 'fav' ? ICON.heart : ''}${esc(t(l.name))}<span class="n">${t('{count}', { count: l.items.length })}</span></button>`).join('')
-      + `<button class="chip focusable add" id="libNew">${ICON.plus}${t('New list')}</button>`;
+        ${l.id === 'fav' ? ICON.heart : ''}${esc(listLabel(l))}<span class="n">${l.items.length}</span></button>`).join('')
+      + `<button class="chip focusable add" id="libNew">${ICON.plus}${T('New list')}</button>`;
     $('#libBar').innerHTML = `
-      <select id="libSort" class="focusable" aria-label="${esc(t('Sort'))}">${Object.entries(LIB_SORTS).map(([k, [label]]) => `<option value="${k}" ${k === sort ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+      ${cur.items.length ? sortBarHtml(LIB_SORT_MODES, sort) : ''}
       <span class="spacer"></span>
-      ${cur.items.length ? `<button class="pill focusable ${editing ? 'primary' : ''}" id="libEdit">${editing ? t('Done') : t('Remove titles')}</button>` : ''}
-      ${cur.id !== 'fav' ? `<button class="pill focusable" id="libRename">${t('Rename')}</button><button class="pill focusable danger" id="libDelete">${t('Delete list')}</button>` : ''}`;
-    const items = [...cur.items].sort(LIB_SORTS[sort][1]);
+      ${cur.items.length ? `<button class="pill focusable ${editing ? 'primary' : ''}" id="libEdit">${editing ? T('Done') : T('Remove titles')}</button>` : ''}
+      ${cur.id !== 'fav' ? `<button class="pill focusable" id="libRename">${T('Rename')}</button><button class="pill focusable danger" id="libDelete">${T('Delete list')}</button>` : ''}`;
+    const items = sortItems(cur.items, sort);
     $('#libGrid').innerHTML = items.length
-      ? `<div class="grid ${editing ? 'editing' : ''}">${items.map(m => (editing ? removable(m) : poster(m))).join('')}</div>`
+      ? `<div class="grid ${editing ? 'editing' : ''}" id="libCards">${items.map(m => (editing ? removable(m) : poster(m))).join('')}</div>`
       : `<div class="lib-empty">${cur.id === 'fav' ? ICON.heart : ICON.bookmark}
-          <h2>${cur.id === 'fav' ? t('No favorites yet') : t('“{name}” is empty', { name: esc(t(cur.name)) })}</h2>
-          <p>${cur.id === 'fav' ? t('Open any movie or series and press <b>Favorite</b> to keep it here.') : t('Open any movie or series and press <b>Add to list</b>.')}</p>
-          <a class="pill primary focusable" href="#/">${t('Find something to watch')}</a></div>`;
+          <h2>${cur.id === 'fav' ? T('No favorites yet') : T('“{name}” is empty', { name: listLabel(cur) })}</h2>
+          <p>${cur.id === 'fav' ? T('Open any movie or series and press <b>Favorite</b> to keep it here.') : T('Open any movie or series and press <b>Add to list</b>.')}</p>
+          <a class="pill primary focusable" href="#/">${T('Find something to watch')}</a></div>`;
 
     $('#libTabs').querySelectorAll('[data-list]').forEach(b => b.onclick = () => { show(library.get(b.dataset.list)); $(`#libTabs [data-list="${CSS.escape(cur.id)}"]`)?.focus(); });
     $('#libNew').onclick = async () => {
-      const name = await ask({ title: t('New list'), value: '', ok: t('Create'), placeholder: t('e.g. Weekend movies') });
+      const name = await ask({ title: T('New list'), value: '', ok: T('Create'), placeholder: T('e.g. Weekend movies') });
       if (name) { show(library.create(name)); $(`#libTabs [data-list="${CSS.escape(cur.id)}"]`)?.focus(); } else $('#libNew')?.focus();
     };
-    $('#libSort').onchange = e => { store.set('libSort', e.target.value); render('#libSort'); };
+    $('#libBar').querySelectorAll('.sort-chip').forEach(btn => btn.onclick = () => {
+      sort = btn.dataset.sort;
+      store.set('libSort', sort);
+      $('#libBar').querySelectorAll('.sort-chip').forEach(b => {
+        const on = b === btn;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on);
+      });
+      reorderDomNodes($('#libCards'), sortItems(cur.items, sort).map(m => `${m.type}:${m.id}`), sortLabel(sort));
+      btn.focus();
+    });
     if ($('#libEdit')) $('#libEdit').onclick = () => { editing = !editing; render('#libEdit'); };
     if ($('#libRename')) $('#libRename').onclick = async () => {
-      const name = await ask({ title: t('Rename list'), value: cur.name, ok: t('Save') });
+      const name = await ask({ title: T('Rename list'), value: cur.name, ok: T('Save') });
       if (name) library.rename(cur.id, name);
       render('#libRename');
     };
     if ($('#libDelete')) $('#libDelete').onclick = async () => {
       const ok = await ask({
-        title: t('Delete “{name}”?', { name: cur.name }),
-        text: cur.items.length ? t(cur.items.length === 1 ? 'Its {count} title stays in your other lists.' : 'Its {count} titles stay in your other lists.', { count: cur.items.length }) : t('The list is empty.'),
-        ok: t('Delete'),
-        danger: true
+        title: T('Delete “{name}”?', { name: listLabel(cur) }),
+        text: cur.items.length ? T('Its {count} titles stay in your other lists.', { count: cur.items.length }) : T('The list is empty.'),
+        ok: T('Delete'), danger: true,
       });
       if (!ok) return $('#libDelete')?.focus();
-      const name = cur.name;
+      const name = listLabel(cur);
       library.remove(cur.id);
       show(library.get('fav'));
       $('#libTabs .chip.active')?.focus();
-      toast(t('Deleted “{name}”', { name }));
+      toast(T('Deleted “{name}”', { name }));
     };
     $('#libGrid').querySelectorAll('.removable').forEach((b, i) => b.onclick = () => {
       const m = cur.items.find(x => `${x.type}:${x.id}` === b.dataset.key);
       if (!m) return;
       library.toggle(cur.id, m);
-      toast(t('Removed “{name}”', { name: m.name }), 2200);
+      toast(T('Removed “{name}”', { name: m.name }), 2200);
       if (!cur.items.length) editing = false;
       render();
       const cards = $('#libGrid').querySelectorAll('.removable');
@@ -516,21 +1103,15 @@ function libraryPage(id) {
 const NATIVE_TEXT = ['Off', 'In video', 'Track', 'No subtitles found for this video', 'Subtitles', 'Sync…', 'Subtitle: ', 'Subtitle failed to load',
   'Sync works with the online subtitles. Choose one in Subtitles first.', '− 0.5s  earlier', 'later  + 0.5s', 'Subtitle sync',
   'If the text comes before the voices, press “later”. If it comes after, press “earlier”.', 'Done', '%d peers · %s', 'storage almost full',
-  'This source could not be loaded (too few peers?). Try another source.', 'Playback failed: ', 'Close'];
+  'This source could not be loaded (too few peers?). Try another source.', 'Playback failed: ', 'Close', 'Reset'];
 const LANGUAGES = [['fa', 'فارسی'], ['en', 'English']];
-function setLanguage(value) {
-  if (value === lang) return;
-  settings.lang = value;
-  store.set('settings', settings);
-  location.reload();
-}
 const HISTORY_PAGE = 100;
 let historyShown = HISTORY_PAGE; // kept, so Back lands on a row that is still drawn
-const watchedTime = s => (s < 3600 ? t('{m} min', { m: Math.round(s / 60) }) : t('{h} h', { h: Math.round(s / 360) / 10 }));
+const watchedTime = s => (s < 3600 ? T('{m} min', { m: num(Math.round(s / 60)) }) : T('{h} h', { h: num(Math.round(s / 360) / 10) }));
 
 function historyRow(e) {
   const pct = e.dur ? Math.min(100, (e.pos / e.dur) * 100) : 0;
-  const status = e.views > 1 ? t('Finished · {views} times', { views: e.views }) : e.views ? t('Finished') : t('{pct}% watched', { pct: Math.round(pct) });
+  const status = e.views > 1 ? T('Finished · {views} times', { views: num(e.views) }) : e.views ? T('Finished') : T('{pct}% watched', { pct: num(Math.round(pct)) });
   const sub = e.season != null ? `S${e.season} · E${e.episode}${e.epTitle ? ' · ' + e.epTitle : ''}` : e.year || '';
   return `<div class="hist-row">
     <a class="hist-link focusable" tabindex="0" href="${titleHref(e, e.videoId)}">
@@ -538,11 +1119,11 @@ function historyRow(e) {
       <div class="hist-text">
         <div class="hist-name" dir="auto">${esc(e.name)}</div>
         ${sub ? `<div class="hist-sub" dir="auto">${esc(sub)}</div>` : ''}
-        <div class="hist-sub"><span class="${e.views ? 'done' : ''}">${esc(status)}</span> · <span dir="auto">${esc(fmtClock(e.at, calendar))}</span></div>
+        <div class="hist-sub hist-meta"><span class="${e.views ? 'done' : ''}">${esc(status)}</span> · <span dir="auto">${esc(fmtClock(e.at, calendar()))}</span></div>
         ${e.views ? '' : `<div class="tile-prog hist-prog"><i style="width:${pct}%"></i></div>`}
       </div>
     </a>
-    <button class="hist-x icon-btn focusable" data-remove="${esc(e.key)}" title="${esc(t('Remove from history'))}" aria-label="${esc(t('Remove {name} from history', { name: e.name }))}">${ICON.x}</button>
+    <button class="hist-x icon-btn focusable" data-remove="${esc(e.key)}" title="${esc(T('Remove from history'))}" aria-label="${esc(T('Remove {name} from history', { name: e.name }))}">${ICON.x}</button>
   </div>`;
 }
 
@@ -556,39 +1137,39 @@ function profilePage() {
     const log = watchHistory.all();
     const s = watchStats(log);
     const since = log.length ? Math.min(...log.map(e => e.first)) : 0;
-    const name = settings.profileName || t('My profile');
-    const stat = (n, label) => `<div class="prof-stat"><b>${esc(lang === 'fa' && typeof n === 'number' ? faDigits(n) : n)}</b><span>${esc(label)}</span></div>`;
+    const name = settings.profileName || T('My profile');
+    const stat = (n, label) => `<div class="prof-stat"><b>${esc(typeof n === 'number' ? num(n) : n)}</b><span>${esc(label)}</span></div>`;
     $('#profHead').innerHTML = `
       <div class="prof-head">
         <div class="prof-avatar">${settings.profileName ? esc([...settings.profileName][0].toUpperCase()) : ICON.user}</div>
         <div class="prof-id">
           <h1 class="page-title" dir="auto">${esc(name)}</h1>
-          ${since ? `<p class="muted">${t('Watching since {date}', { date: `<span dir="auto">${esc(fmtDate(since, calendar))}</span>` })}</p>` : ''}
+          ${since ? `<p class="muted">${T('Watching since {date}', { date: `<span dir="auto">${esc(fmtDate(since, calendar()))}</span>` })}</p>` : ''}
         </div>
-        <button class="pill focusable" id="profName">${t('Edit name')}</button>
+        <button class="pill ghost focusable" id="profName">${T('Edit name')}</button>
       </div>
-      <div class="prof-stats">${stat(s.movies, t('Movies'))}${stat(s.series, t('Series'))}${stat(s.episodes, t('Episodes'))}${stat(watchedTime(s.seconds), t('Watched'))}</div>
-      <div class="lib-bar">
-        <div class="chips lib-tabs prof-lang" role="group" aria-label="${esc(t('Language'))}">${LANGUAGES.map(([v, label]) => `<button class="chip focusable ${v === lang ? 'active' : ''}" aria-pressed="${v === lang}" data-lang="${v}">${label}</button>`).join('')}</div>
+      <div class="prof-stats">${stat(s.movies, T('Movies'))}${stat(s.series, T('Series'))}${stat(s.episodes, T('Episodes'))}${stat(watchedTime(s.seconds), T('Watched'))}</div>
+      <div class="lib-bar prof-bar">
+        <div class="chips lib-tabs prof-lang" role="group" aria-label="${esc(T('Language'))}">${LANGUAGES.map(([v, label]) => `<button class="chip focusable ${v === lang ? 'active' : ''}" aria-pressed="${v === lang}" data-lang="${v}">${label}</button>`).join('')}</div>
         <span class="spacer"></span>
-        ${log.length ? `<button class="pill focusable danger" id="histClear">${t('Clear history')}</button>` : ''}
+        ${log.length ? `<button class="pill focusable danger" id="histClear">${T('Clear history')}</button>` : ''}
       </div>`;
     const days = groupByDay(log.slice(0, historyShown));
     $('#histList').innerHTML = log.length
-      ? days.map(d => `<h2 class="hist-day" dir="auto">${esc(dayLabel(d.day, calendar))}</h2>${d.items.map(historyRow).join('')}`).join('')
-        + (log.length > historyShown ? `<button class="pill focusable hist-more" id="histMore">${t('Show more')}</button>` : '')
-      : `<div class="lib-empty">${ICON.user}<h2>${t('Nothing watched yet')}</h2>
-          <p>${t('Movies and episodes you watch show up here with their date.')}</p>
-          <a class="pill primary focusable" href="#/">${t('Find something to watch')}</a></div>`;
+      ? days.map(d => `<section class="hist-group"><h2 class="hist-day" dir="auto">${esc(dayLabel(d.day, calendar()))}</h2><div class="hist-list">${d.items.map(historyRow).join('')}</div></section>`).join('')
+        + (log.length > historyShown ? `<button class="pill focusable hist-more" id="histMore">${T('Show more')}</button>` : '')
+      : `<div class="lib-empty">${ICON.user}<h2>${T('Nothing watched yet')}</h2>
+          <p>${T('Movies and episodes you watch show up here with their date.')}</p>
+          <a class="pill primary focusable" href="#/">${T('Find something to watch')}</a></div>`;
 
     $('#profName').onclick = async () => {
-      const value = await ask({ title: t('Your name'), value: settings.profileName, ok: t('Save'), placeholder: t('Your name') });
+      const value = await ask({ title: T('Your name'), value: settings.profileName, ok: T('Save'), placeholder: T('Your name') });
       if (value) { settings.profileName = value.trim().slice(0, 40); store.set('settings', settings); }
       render('#profName');
     };
-    view.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => setLanguage(b.dataset.lang));
+    view.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => switchLang(b.dataset.lang));
     if ($('#histClear')) $('#histClear').onclick = async () => {
-      const ok = await ask({ title: t('Clear watch history?'), text: t('Continue watching and your lists stay as they are.'), ok: t('Clear'), danger: true });
+      const ok = await ask({ title: T('Clear watch history?'), text: T('Continue watching and your lists stay as they are.'), ok: T('Clear'), danger: true });
       if (ok) watchHistory.clear();
       render(ok ? '#profName' : '#histClear');
     };
@@ -610,25 +1191,26 @@ function profilePage() {
   if (memo) { scrollTo(0, memo.y); restoreIn(view, memo); }
 }
 
-const removable = m => `<button class="poster-card removable focusable" data-key="${esc(`${m.type}:${m.id}`)}" aria-label="${esc(t('Remove {name}', { name: m.name }))}">
+const removable = m => `<button class="poster-card removable focusable" data-key="${esc(`${m.type}:${m.id}`)}" aria-label="${esc(T('Remove {name}', { name: m.name }))}">
     <div class="poster-art">${m.poster ? lazyImg(m.poster) : ''}<span class="remove-x">${ICON.x}</span></div>
     <div class="poster-name">${esc(m.name)}</div>
     <div class="poster-sub">${esc(m.year || '')}</div>
   </button>`;
 
 // Small modal for a name or a yes/no question. Resolves to the text, true, or null (cancelled).
-function ask({ title, text = '', value, ok = 'OK', danger = false, placeholder = '' }) {
+function ask({ title, text = '', value, ok = T('OK'), danger = false, placeholder = '' }) {
   const d = $('#ask');
   const withInput = value !== undefined;
   d.innerHTML = `<form id="askForm">
-    <h2 style="margin-top:0">${esc(title)}</h2>
+    <h1 id="askTitle" style="margin-top:0;font-size:1.3rem">${esc(title)}</h1>
     ${text ? `<p class="muted">${esc(text)}</p>` : ''}
-    ${withInput ? `<input id="askInput" class="focusable" maxlength="40" autocomplete="off" value="${esc(value)}" placeholder="${esc(placeholder)}">` : ''}
-    <div class="actions"><button type="button" class="pill focusable" id="askCancel">${t('Cancel')}</button>
-      <button class="pill primary focusable ${danger ? 'danger' : ''}" id="askOk">${esc(ok === 'OK' ? t('OK') : ok)}</button></div></form>`;
+    ${withInput ? kbRowHtml(`<input id="askInput" class="focusable" maxlength="120" autocomplete="off" value="${esc(value)}" placeholder="${esc(placeholder)}">`, 'askInput', title) : ''}
+    <div class="actions"><button type="button" class="pill focusable" id="askCancel">${T('Cancel')}</button>
+      <button class="pill primary focusable ${danger ? 'danger' : ''}" id="askOk">${esc(ok)}</button></div></form>`;
   return new Promise(resolve => {
     let result = null;
     d.onclose = () => { d.onclose = null; resolve(result); };
+    bindKbTriggers(d);
     $('#askCancel').onclick = () => d.close();
     $('#askForm').onsubmit = e => {
       e.preventDefault();
@@ -650,19 +1232,20 @@ function openListPicker(meta, onChange) {
   d.onclose = () => { d.onclose = null; $('#listBtn')?.focus(); };
   const render = focusId => {
     const lists = library.lists().filter(l => l.id !== 'fav');
-    d.innerHTML = `<h2 style="margin-top:0">${t('Add to list')}</h2>
+    d.innerHTML = `<h1 id="askTitle" style="margin-top:0;font-size:1.3rem">${T('Add to list')}</h1>
       <p class="muted" style="margin-top:-.4rem">${esc(meta.name)}</p>
       <div class="pick">${lists.map(l => {
         const on = library.has(l.id, meta);
         return `<button class="opt focusable ${on ? 'active' : ''}" data-list="${esc(l.id)}" role="checkbox" aria-checked="${on}">
-          <span class="box">${on ? ICON.check : ''}</span><span class="t">${esc(t(l.name))}</span><span class="p">${l.items.length}</span></button>`;
+          <span class="box">${on ? ICON.check : ''}</span><span class="t">${esc(listLabel(l))}</span><span class="p">${l.items.length}</span></button>`;
       }).join('')}</div>
-      <form class="pick-new" id="pickNew"><input id="pickName" class="focusable" maxlength="40" autocomplete="off" placeholder="${esc(t('New list name'))}">
-        <button class="pill focusable">${ICON.plus}${t('Create')}</button></form>
-      <div class="actions"><button class="pill primary focusable" id="pickDone">${t('Done')}</button></div>`;
+      <form class="pick-new" id="pickNew">${kbRowHtml(`<input id="pickName" class="focusable" maxlength="40" autocomplete="off" placeholder="${esc(T('New list name'))}">`, 'pickName', T('New list name'))}
+        <button class="pill focusable">${ICON.plus}${T('Create')}</button></form>
+      <div class="actions"><button class="pill primary focusable" id="pickDone">${T('Done')}</button></div>`;
+    bindKbTriggers(d);
     d.querySelectorAll('[data-list]').forEach(b => b.onclick = () => {
       const on = library.toggle(b.dataset.list, meta);
-      toast(on ? t('Added to {name}', { name: library.get(b.dataset.list).name }) : t('Removed from {name}', { name: library.get(b.dataset.list).name }), 1800);
+      toast(T(on ? 'Added to {name}' : 'Removed from {name}', { name: listLabel(library.get(b.dataset.list)) }), 1800);
       onChange();
       render(b.dataset.list);
     });
@@ -672,7 +1255,7 @@ function openListPicker(meta, onChange) {
       if (!name) return $('#pickName').focus();
       const l = library.create(name);
       library.toggle(l.id, meta);
-      toast(t('Added to {name}', { name }), 1800);
+      toast(T('Added to {name}', { name }), 1800);
       onChange();
       render(l.id);
     };
@@ -684,25 +1267,202 @@ function openListPicker(meta, onChange) {
   (d.querySelector('.opt') || $('#pickName')).focus();
 }
 
+// ---------------------------------------------------------------- Android TV Quick Access Channels & Downloads
+function syncTvHomeChannels(popularItems = []) {
+  try {
+    if (!window.CineMoyAndroid?.syncTvChannel) return;
+    const pinned = store.get('tvPinned', []);
+    const favs = library.get('fav')?.items || [];
+    const seen = new Set();
+    const channelItems = [];
+    for (const m of [...pinned, ...favs, ...popularItems]) {
+      if (!m?.id) continue;
+      const k = `${m.type}:${m.id}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      channelItems.push(brief(m));
+      if (channelItems.length >= 20) break;
+    }
+    const watchNext = Object.values(progress.all()).sort((a, b) => b.updated - a.updated).slice(0, 12);
+    window.CineMoyAndroid.syncTvChannel(JSON.stringify({ channel: channelItems, watchNext }));
+  } catch { /* non-TV or older Android */ }
+}
+
+const isTvPinned = m => store.get('tvPinned', []).some(x => x.type === m.type && x.id === m.id);
+function toggleTvPin(meta) {
+  const list = store.get('tvPinned', []);
+  const idx = list.findIndex(x => x.type === meta.type && x.id === meta.id);
+  let added = false;
+  if (idx >= 0) list.splice(idx, 1);
+  else { list.unshift(brief(meta)); added = true; }
+  store.set('tvPinned', list.slice(0, 20));
+  if (added && window.CineMoyAndroid?.addToTvHome) {
+    window.CineMoyAndroid.addToTvHome(JSON.stringify(brief(meta)));
+  } else {
+    syncTvHomeChannels();
+  }
+  toast(added ? T('Added to TV Home quick access') : T('Removed from TV Home quick access'), 2200);
+}
+
+async function refreshDlBadge() {
+  const dot = $('#dlDot');
+  if (!dot) return;
+  try {
+    const list = await getJSON('/api/downloads');
+    dot.hidden = !list.some(d => d.state === 'downloading' || d.state === 'connecting');
+  } catch { dot.hidden = true; }
+}
+
+async function startDownload(meta, video, stream) {
+  try {
+    const body = {
+      infoHash: stream.infoHash || '',
+      fileIdx: stream.fileIdx ?? null,
+      season: video?.season || 0,
+      episode: video?.episode || 0,
+      trackers: (stream.trackers || []).slice(0, 8),
+      ref: stream.ref || '',
+      url: stream.url || '',
+      title: meta.name,
+      subtitle: video ? `S${video.season} · E${video.episode}${video.title ? ' · ' + video.title : ''}` : String(meta.year || ''),
+      type: meta.type,
+      imdbId: meta.id,
+      videoId: video ? video.id : meta.id,
+      poster: meta.poster || '',
+      background: meta.background || '',
+      year: meta.year || '',
+      rating: meta.rating || '',
+      filename: stream.filename || stream.release || '',
+    };
+    const r = await fetch(api('/api/downloads'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    toast(T('Downloading “{name}”', { name: meta.name }), 2600);
+    refreshDlBadge();
+  } catch (e) {
+    toast(T('Download failed: {error}', { error: e.message }), 4500);
+  }
+}
+
+let dlTimer = null;
+async function downloadsPage() {
+  setTab('downloads');
+  clearInterval(dlTimer);
+  setPage('downloads', `<div class="page">
+    <div class="page-head"><h1 class="page-title">${T('Downloads')}</h1></div>
+    <div id="dlList"><div class="skeleton" style="height:5.5rem"></div></div></div>`);
+
+  const render = async () => {
+    if (view.dataset.page !== 'downloads') { clearInterval(dlTimer); return; }
+    try {
+      const list = await getJSON('/api/downloads');
+      const box = $('#dlList');
+      if (!box) return;
+      const dot = $('#dlDot');
+      if (dot) dot.hidden = !list.some(d => d.state === 'downloading' || d.state === 'connecting');
+      if (!list.length) {
+        box.innerHTML = `<div class="lib-empty">${ICON.download}
+          <h2>${T('No downloads yet')}</h2>
+          <p>${T('Open any movie or series and click the download icon next to a source to save it for offline playback.')}</p>
+          <a class="pill primary focusable" href="#/">${T('Browse titles')}</a></div>`;
+        return;
+      }
+      const focusedKey = document.activeElement?.dataset?.dlAct && `${document.activeElement.dataset.dlAct}:${document.activeElement.dataset.id}`;
+      box.innerHTML = `<div class="dl-list">${list.map(d => {
+        const pct = Math.round((d.progress || 0) * 100);
+        const stateLabel = d.state === 'completed' ? T('Ready offline · {size}', { size: fmtBytes(d.totalBytes || d.downloaded) })
+          : d.state === 'downloading' ? T('{pct}% · {speed} · {downloaded} / {total}', { pct, speed: fmtSpeed(d.speed), downloaded: fmtBytes(d.downloaded), total: fmtBytes(d.totalBytes) })
+          : d.state === 'connecting' ? T('Connecting to peers…')
+          : d.state === 'error' ? T('Error: {error}', { error: d.error || T('Failed') })
+          : T('Paused · {pct}% · {downloaded} / {total}', { pct, downloaded: fmtBytes(d.downloaded), total: fmtBytes(d.totalBytes) });
+        return `<div class="dl-card" data-dl="${esc(d.id)}">
+          <div class="dl-art">${d.poster ? lazyImg(d.poster) : ''}</div>
+          <div class="dl-info">
+            <div class="dl-title">${esc(d.title)}${d.subtitle ? ` <span class="muted" style="font-weight:400">· ${esc(d.subtitle)}</span>` : ''}</div>
+            <div class="dl-sub">${esc(stateLabel)}</div>
+            ${d.state !== 'completed' ? `<div class="dl-bar"><i style="width:${pct}%"></i></div>` : ''}
+          </div>
+          <div class="dl-acts">
+            ${d.state === 'completed' ? `<button class="pill primary focusable" data-dl-act="play" data-id="${esc(d.id)}">▶ ${T('Play')}</button>
+              <a class="pill focusable" href="${esc(api(`/api/downloads/${d.id}/file`))}" download>${T('Save file')}</a>`
+              : (d.state === 'downloading' || d.state === 'connecting')
+                ? `<button class="pill focusable" data-dl-act="pause" data-id="${esc(d.id)}">${T('Pause')}</button>`
+                : `<button class="pill primary focusable" data-dl-act="resume" data-id="${esc(d.id)}">${T('Resume')}</button>`}
+            <button class="pill danger focusable" data-dl-act="del" data-id="${esc(d.id)}">${T('Delete')}</button>
+          </div>
+        </div>`;
+      }).join('')}</div>`;
+
+      box.querySelectorAll('[data-dl-act]').forEach(b => b.onclick = async () => {
+        const id = b.dataset.id, act = b.dataset.dlAct;
+        const item = list.find(x => x.id === id);
+        if (act === 'play' && item) {
+          return player.open({
+            meta: { id: item.imdbId || item.id, type: item.type || 'movie', name: item.title, poster: item.poster, background: item.background, year: item.year, rating: item.rating, videos: [] },
+            video: item.season ? { id: item.videoId, season: item.season, episode: item.episode, title: '' } : null,
+            stream: { url: api(`/api/downloads/${item.id}/stream`), release: item.fileName, filename: item.fileName, localDownload: true },
+            resumeAt: 0,
+          });
+        }
+        if (act === 'pause') await fetch(api(`/api/downloads/${id}/pause`), { method: 'POST' });
+        else if (act === 'resume') await fetch(api(`/api/downloads/${id}/resume`), { method: 'POST' });
+        else if (act === 'del') { await fetch(api(`/api/downloads/${id}`), { method: 'DELETE' }); toast(T('Download removed'), 2000); }
+        render();
+      });
+      if (focusedKey) {
+        const [a, i] = focusedKey.split(':');
+        box.querySelector(`[data-dl-act="${CSS.escape(a)}"][data-id="${CSS.escape(i)}"]`)?.focus();
+      }
+    } catch (e) {
+      if ($('#dlList')) $('#dlList').innerHTML = `<div class="error">${esc(T('Could not load downloads: {error}', { error: e.message }))}</div>`;
+    }
+  };
+  await render();
+  dlTimer = setInterval(render, 1500);
+}
+
 function renderLibActions(meta) {
   const box = $('#libActions');
   if (!box) return;
   const fav = library.isFav(meta), lists = library.listsWith(meta);
+  const showTvPin = !!window.CineMoyAndroid?.isAndroidTv?.();
+  const pinned = showTvPin && isTvPinned(meta);
   box.innerHTML = `
-    <button class="pill ghost lib-btn focusable ${fav ? 'on' : ''}" id="favBtn" aria-pressed="${fav}">${ICON.heart}<span>${fav ? t('Favorited') : t('Favorite')}</span></button>
-    <button class="pill ghost lib-btn focusable ${lists.length ? 'on' : ''}" id="listBtn">${ICON.bookmark}<span>${lists.length === 1 ? esc(lists[0].name) : lists.length ? t('In {count} lists', { count: lists.length }) : t('Add to list')}</span></button>`;
+    <button class="pill ghost lib-btn focusable ${fav ? 'on' : ''}" id="favBtn" aria-pressed="${fav}">${ICON.heart}<span>${fav ? T('Favorited') : T('Favorite')}</span></button>
+    <button class="pill ghost lib-btn focusable ${lists.length ? 'on' : ''}" id="listBtn">${ICON.bookmark}<span>${lists.length === 1 ? esc(listLabel(lists[0])) : lists.length ? T('In {count} lists', { count: lists.length }) : T('Add to list')}</span></button>
+    ${showTvPin ? `<button class="pill ghost lib-btn focusable ${pinned ? 'on' : ''}" id="tvHomeBtn" aria-pressed="${pinned}">${ICON.tv}<span>${pinned ? T('On TV Home') : T('Add to TV Home')}</span></button>` : ''}`;
   $('#favBtn').onclick = () => {
     const on = library.toggle('fav', meta);
-    toast(on ? t('Added to Favorites') : t('Removed from Favorites'), 1800);
+    toast(on ? T('Added to Favorites') : T('Removed from Favorites'), 1800);
     renderLibActions(meta);
     $('#favBtn').classList.add('just');
     $('#favBtn').focus();
+    syncTvHomeChannels();
   };
   $('#listBtn').onclick = () => openListPicker(meta, () => renderLibActions(meta));
+  if ($('#tvHomeBtn')) $('#tvHomeBtn').onclick = () => {
+    toggleTvPin(meta);
+    renderLibActions(meta);
+    $('#tvHomeBtn').focus();
+  };
 }
 
 const FARSI_AUDIO = /🇮🇷|farsi|persian|dubbed[ ._-]?fa|دوبله/i;
 const HARD_CODEC = /x265|hevc|h\.?265|10[ .-]?bit|\bdts\b|truehd|atmos|\bac-?3\b|\bddp?\s?5|\beac3\b/i;
+const DV_RE = /\b(dolby[ ._-]?vision|dovi|dv)\b/i;
+const HDR_RE = /\b(hdr10\+|hdr10plus|hdr10|hdr|hlg)\b/i;
+function hdrLabel(s) {
+  const text = `${s.release || ''} ${s.filename || ''} ${s.quality || ''}`;
+  const dv = DV_RE.test(text);
+  const h = text.match(HDR_RE)?.[1]?.toUpperCase().replace('HDR10PLUS', 'HDR10+');
+  if (dv && h) return `DV · ${h}`;
+  if (dv) return T('Dolby Vision');
+  return h || '';
+}
 
 const FOREIGN_DUB = /[Ѐ-ӿ]|\b(dub|mvo|avo|rus|ukr|ita|esp|spa|lat|latino|castellano|french|vff|truefrench|hindi|tamil|telugu|multi|dual)\b/i;
 const qOf = s => (/4k|2160/i.test(s.quality + s.name) ? '4K' : /1080/.test(s.quality + s.name) ? '1080p' : /720/.test(s.quality + s.name) ? '720p' : 'SD');
@@ -765,10 +1525,11 @@ async function detail(type, id, videoId) {
   if (!ready) setPage('detail', `<div class="detail"><section class="hero detail-hero"><div class="hero-info in"><div class="skeleton" style="height:3.5rem;width:22rem;max-width:80%"></div></div></section></div>`);
   let meta;
   try { meta = await metaP; }
-  catch (e) { setPage('detail', `<div class="page"><div class="error">${t('Could not load title: {error}', { error: esc(e.message) })}</div></div>`); return; }
+  catch (e) { setPage('detail', `<div class="page"><div class="error">${esc(T('Could not load title: {error}', { error: e.message }))}</div></div>`); return; }
   if (location.hash.indexOf(`#/title/${type}/${encodeURIComponent(id)}`) !== 0) return; // navigated away meanwhile
 
   const saved = progress.get(meta.id);
+  setAmbientBg(meta.background || meta.poster || '');
   setPage('detail', `<div class="detail">
     <section class="hero detail-hero">
       ${meta.background || meta.poster ? `<img class="hero-bg on" src="${esc(meta.background || meta.poster)}" alt="">` : ''}
@@ -781,18 +1542,18 @@ async function detail(type, id, videoId) {
       </div>
     </section>
     <div class="detail-body ${type === 'series' ? 'split' : ''}">
-      ${type === 'series' ? `<div><h2>${t('Episodes')}</h2><select class="season focusable" id="seasonSel"></select><div class="episodes" id="eps"></div></div>` : ''}
-      <div><h2 id="srcTitle">${t('Sources')}</h2><div class="chips" id="qChips"></div><div class="sources" id="sources"></div></div>
+      ${type === 'series' ? `<div><h2>${T('Episodes')}</h2><select class="season focusable" id="seasonSel"></select><div class="episodes" id="eps"></div></div>` : ''}
+      <div><h2 id="srcTitle">${T('Sources')}</h2><div class="chips" id="qChips"></div><div class="sources" id="sources"></div></div>
     </div></div>`);
   renderLibActions(meta);
 
   if (type === 'movie') return loadSources(meta, null);
 
-  if (!meta.videos.length) { $('#sources').innerHTML = `<div class="empty">${t('No episodes listed.')}</div>`; return; }
+  if (!meta.videos.length) { $('#sources').innerHTML = `<div class="empty">${T('No episodes listed.')}</div>`; return; }
   const seasons = [...new Set(meta.videos.map(v => v.season))];
   let current = meta.videos.find(v => v.id === videoId) || meta.videos.find(v => v.id === saved?.videoId) || meta.videos[0];
   const sel = $('#seasonSel');
-  sel.innerHTML = seasons.map(s => `<option value="${s}">${t('Season {season}', { season: s })}</option>`).join('');
+  sel.innerHTML = seasons.map(s => `<option value="${s}">${T('Season {season}', { season: s })}</option>`).join('');
   sel.value = current.season;
 
   const renderEps = () => {
@@ -800,7 +1561,7 @@ async function detail(type, id, videoId) {
     $('#eps').innerHTML = eps.map(v => `
       <button class="ep focusable ${v.id === current.id ? 'active' : ''}" data-id="${esc(v.id)}">
         <span class="ep-art">${v.thumbnail ? lazyImg(v.thumbnail) : ''}</span>
-        <div style="text-align:start"><div class="n">${t('Episode {episode}', { episode: v.episode })}${v.released ? ' · ' + fmtDate(v.released, calendar) : ''}</div><div>${esc(v.title || '')}</div></div>
+        <div style="text-align:left"><div class="n">${T('Episode {episode}', { episode: v.episode })}${v.released ? ' · ' + new Date(v.released).toLocaleDateString(isFa() ? 'fa-IR' : undefined) : ''}</div><div>${esc(v.title || '')}</div></div>
       </button>`).join('');
     $('#eps').querySelectorAll('.ep').forEach(b => b.onclick = () => {
       current = meta.videos.find(v => v.id === b.dataset.id);
@@ -821,19 +1582,20 @@ async function loadSources(meta, video) {
   const box = $('#sources');
   const actions = $('#heroActions');
   const videoId = video ? video.id : meta.id;
-  $('#srcTitle').textContent = video ? t('Sources · S{season} E{episode}', { season: video.season, episode: video.episode }) : t('Sources');
+  const epLabel = video ? ` S${video.season} E${video.episode}` : '';
+  $('#srcTitle').textContent = video ? T('Sources · S{season} E{episode}', { season: video.season, episode: video.episode }) : T('Sources');
   $('#qChips').innerHTML = '';
   box.innerHTML = Array.from({ length: 5 }, () => '<div class="skeleton" style="height:4.2rem"></div>').join('');
-  actions.innerHTML = `<button class="pill primary play-btn" disabled>${t('Finding the best source…')}</button>`;
+  actions.innerHTML = `<button class="pill primary play-btn" disabled>${T('Finding the best source…')}</button>`;
   let list;
   try {
     list = await cachedJSON(streamsPath(meta.type, videoId), 5 * 60 * 1000);
   } catch (e) {
-    if (token === sourcesToken) { box.innerHTML = `<div class="error">${t('Torrentio error: {error}', { error: esc(e.message) })}</div>`; actions.innerHTML = ''; }
+    if (token === sourcesToken) { box.innerHTML = `<div class="error">${esc(T('Torrentio error: {error}', { error: e.message }))}</div>`; actions.innerHTML = ''; }
     return;
   }
   if (token !== sourcesToken) return;
-  if (!list.length) { box.innerHTML = `<div class="empty">${t('No sources found for this title.')}</div>`; actions.innerHTML = ''; return; }
+  if (!list.length) { box.innerHTML = `<div class="empty">${T('No sources found for this title.')}</div>`; actions.innerHTML = ''; return; }
 
   // One-click play: resume with the same source if there is saved progress for this video.
   const saved = progress.get(meta.id);
@@ -842,13 +1604,12 @@ async function loadSources(meta, video) {
   const speed = netSpeed();
   const best = pickBest(list, { same: resume?.src, secs });
   const facts = [qOf(best), best.size, best.infoHash ? `👤 ${best.seeders}` : '⚡ Debrid',
-    speed && t('Your speed ~{speed}', { speed: fmtSpeed(speed) })].filter(Boolean).map(esc).join(' · ');
-  const playLabel = resume
-    ? (video ? t('Resume S{season} E{episode} · {time}', { season: video.season, episode: video.episode, time: fmtTime(resume.pos) }) : t('Resume · {time}', { time: fmtTime(resume.pos) }))
-    : (video ? t('Play S{season} E{episode}', { season: video.season, episode: video.episode }) : t('Play'));
-  actions.innerHTML = `<button class="pill primary play-btn focusable" id="playBest">▶ ${playLabel}</button>
+    speed && T('Your speed ~{speed}', { speed: fmtSpeed(speed) })].filter(Boolean).map(esc).join(' · ');
+  actions.innerHTML = `<button class="pill primary play-btn focusable" id="playBest">▶ ${resume ? T('Resume{episode} · {time}', { episode: epLabel, time: fmtTime(resume.pos) }) : T('Play{episode}', { episode: epLabel })}</button>
+    <button class="pill ghost lib-btn focusable" id="dlBest">${ICON.download}<span>${T('Download')}</span></button>
     <span class="play-src">${facts}</span>`;
   $('#playBest').onclick = () => player.open({ meta, video, stream: best });
+  $('#dlBest').onclick = () => startDownload(meta, video, best);
   if (best.infoHash) {
     const tr = new URLSearchParams();
     (best.trackers || []).slice(0, 6).forEach(x => tr.append('tr', x));
@@ -857,32 +1618,41 @@ async function loadSources(meta, video) {
   // On a TV nothing is focused after navigation: start on the Play button.
   if (!view.contains(document.activeElement) || document.activeElement === document.body) $('#playBest').focus();
 
-  const qualities = ['All', ...['4K', '1080p', '720p', 'SD'].filter(q => list.some(s => qOf(s) === q))];
+  const hasHdr = list.some(s => !!hdrLabel(s));
+  const qualities = ['All', ...['4K', '1080p', '720p', 'SD'].filter(q => list.some(s => qOf(s) === q)), ...(hasHdr ? ['HDR'] : [])];
   let filter = 'All';
   const score = sourceScore({ secs });
   const rank = new Map(list.map(s => [s, s === best ? -Infinity : score(s)]));
   const render = () => {
-    const shown = list.filter(s => filter === 'All' || qOf(s) === filter).sort((a, b) => rank.get(a) - rank.get(b));
-    box.innerHTML = shown.map((s, i) => {
+    const shown = list.filter(s => filter === 'All' || (filter === 'HDR' ? !!hdrLabel(s) : qOf(s) === filter)).sort((a, b) => rank.get(a) - rank.get(b));
+    box.innerHTML = shown.map(s => {
       const q = qOf(s);
+      const hdr = hdrLabel(s);
+      const idx = list.indexOf(s);
       const need = speed ? needBps(s, secs) : 0;
       const fit = !need ? '' : need <= speed
-        ? `<span class="badge fa">${t('Smooth on your connection')}</span>`
-        : `<span class="badge">${esc(t('Needs {speed}', { speed: fmtSpeed(need) }))}</span>`;
-      return `<button class="src focusable" data-i="${list.indexOf(s)}">
-        <div class="q ${q === '4K' ? 'k4' : q === '1080p' ? 'p1080' : ''}">${q}</div>
-        <div><div class="rel">${esc(s.release)}</div>
-          <div class="facts">${s === best ? `<span class="badge best">${t('★ Best pick')}</span>` : ''}${s.size ? `<span>💾 ${esc(s.size)}</span>` : ''}${s.infoHash ? `<span class="seed">👤 ${s.seeders}</span>` : '<span class="seed">⚡ Debrid</span>'}${fit}
-            ${s.source ? `<span>${esc(s.source)}</span>` : ''}
-            ${FARSI_AUDIO.test(s.release + s.filename) ? `<span class="badge fa">${t('Farsi audio')}</span>` : ''}
-            ${isHardCodec(s) && !canPlayHardCodecs() ? `<span class="badge" title="${esc(t('Browsers usually cannot decode this codec. Install ffmpeg on the server.'))}">${t('may not play')}</span>` : ''}
-          </div></div>
-        <div class="muted">▶</div>
-      </button>`;
-    }).join('') || `<div class="empty">${t('No sources in this quality.')}</div>`;
+        ? `<span class="badge fa">${T('Smooth on your connection')}</span>`
+        : `<span class="badge">${esc(T('Needs {speed}', { speed: fmtSpeed(need) }))}</span>`;
+      return `<div class="src-row">
+        <button class="src focusable" data-i="${idx}">
+          <div class="q ${q === '4K' ? 'k4' : q === '1080p' ? 'p1080' : ''}">${q}</div>
+          <div><div class="rel">${esc(s.release)}</div>
+            <div class="facts">${s === best ? `<span class="badge best">★ ${T('Best pick')}</span>` : ''}${hdr ? `<span class="badge hdr">${esc(hdr)}</span>` : ''}${s.size ? `<span>💾 ${esc(s.size)}</span>` : ''}${s.infoHash ? `<span class="seed">👤 ${s.seeders}</span>` : '<span class="seed">⚡ Debrid</span>'}${fit}
+              ${s.source ? `<span>${esc(s.source)}</span>` : ''}
+              ${FARSI_AUDIO.test(s.release + s.filename) ? `<span class="badge fa">${T('Farsi audio')}</span>` : ''}
+              ${isHardCodec(s) && !canPlayHardCodecs() ? `<span class="badge" title="${esc(T('Browsers usually cannot decode this codec. Install ffmpeg on the server.'))}">${T('may not play')}</span>` : ''}
+            </div></div>
+          <div class="muted">▶</div>
+        </button>
+        <button class="src-dl focusable" data-dl-i="${idx}" title="${esc(T('Download'))}" aria-label="${esc(T('Download {name}', { name: s.release }))}">${ICON.download}</button>
+        <button class="src-copy focusable" data-copy-i="${idx}" title="${esc(T('Copy link'))}" aria-label="${esc(T('Copy link for {name}', { name: s.release }))}">${ICON.copy}</button>
+      </div>`;
+    }).join('') || `<div class="empty">${T('No sources in this quality.')}</div>`;
     box.querySelectorAll('.src').forEach(b => b.onclick = () => player.open({ meta, video, stream: list[b.dataset.i] }));
+    box.querySelectorAll('.src-dl').forEach(b => b.onclick = () => startDownload(meta, video, list[b.dataset.dlI]));
+    box.querySelectorAll('.src-copy').forEach(b => b.onclick = () => copyText(streamCopyUrl(list[b.dataset.copyI], meta, video)));
   };
-  $('#qChips').innerHTML = qualities.map(q => `<button class="chip focusable ${q === filter ? 'active' : ''}" data-q="${q}">${q === 'All' ? t('All') : q}</button>`).join('');
+  $('#qChips').innerHTML = qualities.map(q => `<button class="chip focusable ${q === filter ? 'active' : ''}" data-q="${q}">${esc(T(q))}</button>`).join('');
   $('#qChips').querySelectorAll('.chip').forEach(c => c.onclick = () => {
     filter = c.dataset.q;
     $('#qChips').querySelectorAll('.chip').forEach(x => x.classList.toggle('active', x === c));
@@ -892,6 +1662,15 @@ async function loadSources(meta, video) {
 }
 
 // ---------------------------------------------------------------- player
+function applySubStyle() {
+  const s = document.documentElement.style;
+  s.setProperty('--sub-size', Math.round((settings.subSize || 34) * (innerWidth < 800 ? 0.6 : innerWidth / 1600)) + 'px');
+  s.setProperty('--sub-color', settings.subColor || '#ffffff');
+  s.setProperty('--sub-bg', settings.subBg ?? 'rgba(0, 0, 0, .52)');
+}
+addEventListener('resize', applySubStyle);
+applySubStyle();
+
 const player = (() => {
   const root = $('#player'), video = $('#video'), overlay = $('#subOverlay'), panel = $('#panel');
   const loading = $('#loading');
@@ -912,7 +1691,7 @@ const player = (() => {
     loading.hidden = false;
     loading.style.pointerEvents = 'auto';
     loading.innerHTML = `<div class="error" style="font-size:1.1rem">${esc(msg)}</div>
-      <button class="pill primary focusable" id="errBack">${t('Choose another source')}</button>`;
+      <button class="pill primary focusable" id="errBack">${T('Choose another source')}</button>`;
     $('#errBack').onclick = close;
     $('#errBack').focus();
   }
@@ -946,19 +1725,19 @@ const player = (() => {
     if (isCompat() || !serverConfig.ffmpeg) return false;
     const at = now();
     st.mode = 'compat';
-    toast(reason || t('Using compatibility mode (ffmpeg)'));
-    showLoading(t('Converting video for this device…'));
+    toast(reason || T('Using compatibility mode (ffmpeg)'));
+    showLoading(T('Converting video for this device…'));
     setSource(at);
     return true;
   }
 
-  function seekTo(sec) {
-    sec = Math.max(0, Math.min(sec, (total() || Infinity) - 1));
+  function seekTo(t) {
+    t = Math.max(0, Math.min(t, (total() || Infinity) - 1));
     if (isCompat()) {
-      const rel = sec - st.offset;
+      const rel = t - st.offset;
       const buffered = [...Array(video.buffered.length).keys()].some(i => rel >= video.buffered.start(i) && rel <= video.buffered.end(i));
-      if (buffered) video.currentTime = rel; else { showLoading(t('Seeking…')); setSource(sec); }
-    } else video.currentTime = sec;
+      if (buffered) video.currentTime = rel; else { showLoading(T('Seeking…')); setSource(t); }
+    } else video.currentTime = t;
     wake();
   }
 
@@ -983,7 +1762,8 @@ const player = (() => {
     st.returnFocus = document.activeElement;
     if (window.CineMoyAndroid) return openNative(resumeAt);
 
-    $('#pTitle').textContent = meta.name + (ep ? ` — S${ep.season}E${ep.episode}${ep.title ? ' · ' + ep.title : ''}` : '');
+    $('#pTitle').textContent = meta.name;
+    $('#pSubTitle').textContent = ep ? `S${ep.season} · E${ep.episode}${ep.title ? ' · ' + ep.title : ''}` : (stream.localDownload ? T('Offline download') : String(meta.year || ''));
     $('#pNext').hidden = !nextEpisode();
     $('#pAudio').hidden = true;
     panel.hidden = true;
@@ -991,7 +1771,7 @@ const player = (() => {
     document.body.style.overflow = 'hidden';
     history.pushState({ player: true }, '', location.hash);
     resetLoading();
-    showLoading(stream.infoHash ? t('Connecting to peers…') : t('Loading…'));
+    showLoading(stream.infoHash ? T('Connecting to peers…') : T('Loading…'));
     wake();
     $('#pPlay').focus();
     // Fire-and-forget: on some platforms this promise never settles without a user gesture.
@@ -1004,7 +1784,7 @@ const player = (() => {
 
     const session = st;
     if (serverConfig.ffmpeg) {
-      showLoading(stream.infoHash ? t('Connecting to peers & reading file info…') : t('Reading file info…'));
+      showLoading(stream.infoHash ? T('Connecting to peers & reading file info…') : T('Reading file info…'));
       try {
         st.probe = await getJSON(`/api/probe?${srcQuery}`);
       } catch { /* fall back to direct play */ }
@@ -1012,7 +1792,7 @@ const player = (() => {
       if (st.probe && !st.probe.browserSafe) st.mode = 'compat';
       renderAudioButton();
     }
-    if (resumeAt) toast(t('Resuming from {time}', { time: fmtTime(resumeAt) }));
+    if (resumeAt) toast(T('Resuming from {time}', { time: fmtTime(resumeAt) }));
     setSource(resumeAt || 0);
   }
 
@@ -1026,12 +1806,12 @@ const player = (() => {
         // Skip the first ~12 s while peers are still being found; a finished download says nothing.
         const measuring = s.state === 'ready' && s.peers > 0 && s.progress < 0.97 && ++samples > 8;
         if (measuring) recordSpeed(s.downloadSpeed);
-        const txt = `👤 ${lang === 'fa' ? faDigits(s.peers) : s.peers} ${t('peers')} · ⬇ ${fmtSpeed(s.downloadSpeed)}`;
+        const txt = T('{peers} peers · ⬇ {speed}', { peers: num(s.peers), speed: fmtSpeed(s.downloadSpeed) });
         $('#pStats').textContent = txt;
         const tooSlow = measuring && need && netSpeed() < need
-          ? '\n' + t('Your speed is {speed}, this source needs about {need}. Pick a smaller source.', { speed: fmtSpeed(netSpeed()), need: fmtSpeed(need) })
+          ? '\n' + T('Your speed is {speed}, this source needs about {need}. Pick a smaller source.', { speed: fmtSpeed(netSpeed()), need: fmtSpeed(need) })
           : '';
-        if (!loading.hidden && $('#loadingText')) $('#loadingText').textContent = (s.state === 'ready' ? t('Buffering…') : t('Connecting to peers…')) + '\n' + txt + tooSlow;
+        if (!loading.hidden && $('#loadingText')) $('#loadingText').textContent = (s.state === 'ready' ? T('Buffering…') : T('Connecting to peers…')) + '\n' + txt + tooSlow;
       } catch { /* server busy */ }
     };
     tick();
@@ -1063,7 +1843,7 @@ const player = (() => {
       st.subErrors = res.errors;
       const first = st.subs.find(s => s.lang === 'fa');
       if (settings.autoSub && first) selectSub(first.ref, true);
-      else if (!first && settings.subLangs.includes('fa')) toast(t('No Farsi subtitles found for this title'));
+      else if (!first && settings.subLangs.includes('fa')) toast(T('No Farsi subtitles found for this title'));
     } catch (e) {
       if (st === session) { st.subs = []; st.subErrors = [e.message]; }
     }
@@ -1081,9 +1861,9 @@ const player = (() => {
       if (st !== session || st.subRef !== ref) return;
       st.cues = cues;
       const s = st.subs?.find(x => x.ref === ref);
-      if (s) toast(`${auto ? t('Subtitle: ') : ''}${s.provider} · ${s.label}`.slice(0, 120));
+      if (s) toast(`${auto ? T('Subtitle:') + ' ' : ''}${s.provider} · ${s.label}`.slice(0, 120));
     } catch (e) {
-      toast(t('Subtitle failed: {error}', { error: e.message }));
+      toast(T('Subtitle failed: {error}', { error: e.message }));
       if (st === session) st.subRef = null;
     }
     refreshPanel();
@@ -1093,10 +1873,10 @@ const player = (() => {
     const buf = await file.arrayBuffer();
     const r = await fetch(api(`/api/parse?lang=${(settings.subLangs || 'fa').split(',')[0]}`), { method: 'POST', body: buf, headers: { 'Content-Type': 'application/octet-stream' } });
     const j = await r.json();
-    if (!r.ok) return toast(j.error || t('Could not read file'));
+    if (!r.ok) return toast(j.error || T('Could not read file'));
     st.subRef = 'local';
     st.cues = j.cues;
-    toast(t('Loaded {name}', { name: file.name }));
+    toast(T('Loaded {name}', { name: file.name }));
     refreshPanel();
   }
 
@@ -1139,21 +1919,21 @@ const player = (() => {
     const list = st.subs;
     const LANG = { fa: 'فارسی', en: 'English', ar: 'العربية', tr: 'Türkçe' };
     panel.innerHTML = `
-      <h3>${t('Subtitles')}</h3>
-      <div class="opt-row"><span class="muted">${t('Sync')}</span>
+      <h3>${T('Subtitles')}</h3>
+      <div class="opt-row"><span class="muted">${T('Sync')}</span>
         <button class="pill focusable" data-act="d-">−0.5s</button><span class="val">${st.delay > 0 ? '+' : ''}${st.delay.toFixed(1)}s</span><button class="pill focusable" data-act="d+">+0.5s</button>
-        <span class="muted" style="margin-left:.6rem">${t('Size')}</span>
+        <span class="muted" style="margin-left:.6rem">${T('Size')}</span>
         <button class="pill focusable" data-act="s-">A−</button><button class="pill focusable" data-act="s+">A+</button>
       </div>
-      <button class="opt focusable ${!st.subRef ? 'active' : ''}" data-ref="">${t('Off')}</button>
-      ${st.subRef === 'local' ? `<button class="opt focusable active" data-ref="local"><div class="t">${t('Local file')}</div></button>` : ''}
-      ${list == null ? `<div class="empty"><div class="spinner" style="margin:auto"></div>${t('Searching subtitles…')}</div>`
+      <button class="opt focusable ${!st.subRef ? 'active' : ''}" data-ref="">${T('Off')}</button>
+      ${st.subRef === 'local' ? `<button class="opt focusable active" data-ref="local"><div class="t">${T('Local file')}</div></button>` : ''}
+      ${list == null ? `<div class="empty"><div class="spinner" style="margin:auto"></div>${T('Searching subtitles…')}</div>`
         : list.length ? list.map(s => `<button class="opt focusable ${s.ref === st.subRef ? 'active' : ''}" data-ref="${s.ref}">
-            <div class="t" dir="auto">${esc(s.label)}</div><div class="p">${s.match >= MATCH ? `<b class="match">${t('✓ Matches this video')}</b> · ` : ''}${esc(LANG[s.lang] || s.lang)} · ${esc(s.provider)}${s.downloads ? ' · ⬇ ' + s.downloads : ''}${s.author ? ' · ' + esc(s.author) : ''}</div></button>`).join('')
-        : `<div class="empty">${t('No subtitles found.')}</div>`}
+            <div class="t" dir="auto">${esc(s.label)}</div><div class="p">${s.match >= MATCH ? `<b class="match">✓ ${T('Matches this video')}</b> · ` : ''}${esc(LANG[s.lang] || s.lang)} · ${esc(s.provider)}${s.downloads ? ' · ⬇ ' + s.downloads : ''}${s.author ? ' · ' + esc(s.author) : ''}</div></button>`).join('')
+        : `<div class="empty">${T('No subtitles found.')}</div>`}
       ${st.subErrors?.length ? `<p class="muted" style="font-size:.75rem">${st.subErrors.map(esc).join('<br>')}</p>` : ''}
-      ${!settings.subdlKey ? `<p class="muted" style="font-size:.8rem">${t('Tip: add a free SubDL API key in Settings for many more Farsi subtitles.')}</p>` : ''}
-      <label class="pill focusable" style="display:inline-block;margin-top:.6rem" tabindex="0">${t('Load from file…')}<input type="file" accept=".srt,.vtt,.ass,.ssa,.zip" hidden id="subFile"></label>`;
+      ${!settings.subdlKey ? `<p class="muted" style="font-size:.8rem">${T('Tip: add a free SubDL API key in Settings for many more Farsi subtitles.')}</p>` : ''}
+      <label class="pill focusable" style="display:inline-block;margin-top:.6rem" tabindex="0">${T('Load from file…')}<input type="file" accept=".srt,.vtt,.ass,.ssa,.zip" hidden id="subFile"></label>`;
     panel.hidden = false;
     panel.querySelectorAll('.opt').forEach(b => b.onclick = () => selectSub(b.dataset.ref || null));
     panel.querySelectorAll('[data-act]').forEach(b => b.onclick = () => {
@@ -1161,7 +1941,7 @@ const player = (() => {
       if (a === 'd-' || a === 'd+') st.delay = Math.round((st.delay + (a === 'd+' ? 0.5 : -0.5)) * 10) / 10;
       else {
         settings.subSize = Math.max(16, Math.min(72, settings.subSize + (a === 's+' ? 4 : -4)));
-        store.set('settings', settings); applySubSize();
+        store.set('settings', settings); applySubStyle();
       }
       openSubsPanel(true);
       panel.querySelector(`[data-act="${a}"]`).focus();
@@ -1174,11 +1954,11 @@ const player = (() => {
   function openAudioPanel(keepFocus) {
     panel.dataset.kind = 'audio';
     const tracks = st.probe?.audio || [];
-    panel.innerHTML = `<h3>${t('Audio')}</h3>` + tracks.map(a => `
+    panel.innerHTML = `<h3>${T('Audio')}</h3>` + tracks.map(a => `
       <button class="opt focusable ${a.index === st.audio ? 'active' : ''}" data-a="${a.index}">
-        <div class="t">${esc(a.title || a.lang || t('Track {n}', { n: a.index + 1 }))}</div>
+        <div class="t">${esc(a.title || a.lang || T('Track {number}', { number: a.index + 1 }))}</div>
         <div class="p">${esc([a.lang, a.codec, a.channels && a.channels + 'ch'].filter(Boolean).join(' · '))}</div></button>`).join('') +
-      (!serverConfig.ffmpeg ? `<p class="muted">${t('Switching audio tracks needs ffmpeg on the server.')}</p>` : '');
+      (!serverConfig.ffmpeg ? `<p class="muted">${T('Switching audio tracks needs ffmpeg on the server.')}</p>` : '');
     panel.hidden = false;
     panel.querySelectorAll('.opt').forEach(b => b.onclick = () => {
       const idx = Number(b.dataset.a);
@@ -1186,7 +1966,7 @@ const player = (() => {
       const at = now();
       st.audio = idx;
       st.mode = 'compat';
-      showLoading(t('Switching audio…'));
+      showLoading(T('Switching audio…'));
       setSource(at);
       openAudioPanel();
     });
@@ -1194,12 +1974,6 @@ const player = (() => {
   }
 
   function closePanel() { panel.hidden = true; $('#pSubs').focus(); wake(); }
-
-  function applySubSize() {
-    document.documentElement.style.setProperty('--sub-size', Math.round(settings.subSize * (innerWidth < 800 ? 0.6 : innerWidth / 1600)) + 'px');
-  }
-  addEventListener('resize', applySubSize);
-  applySubSize();
 
   // -------- progress / next episode
   function saveProgress(pos = now(), dur = total()) {
@@ -1220,7 +1994,7 @@ const player = (() => {
   async function openNative(resumeAt) {
     const session = st;
     const abs = u => new URL(u, location.href).href;
-    toast(t('Opening player…'));
+    toast(T('Opening player…'));
     let list = [];
     try {
       const res = await Promise.race([
@@ -1233,13 +2007,16 @@ const player = (() => {
     const { meta, ep, stream } = st;
     // The native player draws these subtitles itself (so it can shift them for sync).
     window.CineMoyAndroid.play(JSON.stringify({
-      labels: Object.fromEntries(NATIVE_TEXT.map(text => [text, t(text)])),
+      labels: Object.fromEntries(NATIVE_TEXT.map(text => [text, T(text)])),
       url: abs(st.directUrl),
       title: meta.name,
       subtitle: ep ? `S${ep.season} · E${ep.episode}${ep.title ? ' · ' + ep.title : ''}` : String(meta.year || ''),
       startMs: Math.round((resumeAt || 0) * 1000),
       statusUrl: stream.infoHash ? abs(api(`/api/status/${stream.infoHash}`)) : '',
       preferredSubLang: settings.autoSub ? 'fa' : '',
+      subSize: Number(settings.subSize) || 34,
+      subColor: settings.subColor || '#ffffff',
+      subBg: settings.subBg ?? 'rgba(0,0,0,0.52)',
       subtitles: list.map(s => ({
         cuesUrl: abs(api(`/api/subtitle/${s.ref}`)),
         label: `${s.match >= MATCH ? '✓ ' : ''}${s.provider} · ${s.label}`.slice(0, 90),
@@ -1251,7 +2028,7 @@ const player = (() => {
   window.__cmNativeClosed = (posMs, durMs, ended) => {
     if (!st) return;
     saveProgress(posMs / 1000, durMs / 1000);
-    if (ended && nextEpisode()) { toast(t('Playing next episode…')); playNext(); }
+    if (ended && nextEpisode()) { toast(T('Playing next episode…')); playNext(); }
     else st = null;
   };
 
@@ -1265,11 +2042,11 @@ const player = (() => {
     const next = nextEpisode();
     if (!next) return;
     const { meta, stream } = st;
-    showLoading(t('Finding S{season}E{episode}…', { season: next.season, episode: next.episode }));
+    showLoading(T('Finding S{season}E{episode}…', { season: next.season, episode: next.episode }));
     try {
       const list = await cachedJSON(streamsPath('series', next.id), 5 * 60 * 1000);
       const pick = pickBest(list, { bingeGroup: stream.bingeGroup, secs: runtimeSecs(meta, next) });
-      if (!pick) throw new Error(t('No sources for next episode'));
+      if (!pick) throw new Error(T('No sources for next episode'));
       open({ meta, video: next, stream: pick, resumeAt: 0 });
     } catch (e) {
       close();
@@ -1316,7 +2093,7 @@ const player = (() => {
     if (holdTimer || bufferedAhead() >= Math.min(REBUFFER_S, left - 1)) return false;
     const since = Date.now();
     video.pause();
-    showLoading(t('Buffering…'));
+    showLoading(T('Buffering…'));
     holdTimer = setInterval(() => {
       if (!st || video.ended) return releaseHold(false);
       if (bufferedAhead() >= Math.min(REBUFFER_S, left - 1) || Date.now() - since > REBUFFER_MAX_MS) releaseHold(true);
@@ -1330,7 +2107,7 @@ const player = (() => {
   }
 
   // -------- video events
-  video.addEventListener('waiting', () => { stalled = true; showLoading(t('Buffering…')); });
+  video.addEventListener('waiting', () => { stalled = true; showLoading(T('Buffering…')); });
   video.addEventListener('emptied', () => { stalled = true; releaseHold(false); });
   video.addEventListener('playing', () => {
     if (holdTimer) releaseHold(false); // the viewer pressed play during the hold
@@ -1338,22 +2115,22 @@ const player = (() => {
     hideLoading(); wake();
   });
   video.addEventListener('canplay', () => { if (!holdTimer) hideLoading(); });
-  video.addEventListener('play', () => ($('#pPlay').textContent = '❚❚'));
-  video.addEventListener('pause', () => { $('#pPlay').textContent = '▶'; wake(); });
+  video.addEventListener('play', () => ($('#pPlay').innerHTML = ICON.pause));
+  video.addEventListener('pause', () => { $('#pPlay').innerHTML = ICON.play; wake(); });
   video.addEventListener('loadedmetadata', () => {
     // Audio plays but the video track can't be decoded (typically HEVC) → convert.
-    if (st && !isCompat() && video.videoWidth === 0 && !switchToCompat(t('Video codec not supported here, converting with ffmpeg…')) && !serverConfig.ffmpeg) {
-      toast(t('This video codec is not supported by this device. Try an x264 source or install ffmpeg on the server.'), 7000);
+    if (st && !isCompat() && video.videoWidth === 0 && !switchToCompat(T('Video codec not supported here, converting with ffmpeg…')) && !serverConfig.ffmpeg) {
+      toast(T('This video codec is not supported by this device. Try an x264 source or install ffmpeg on the server.'), 7000);
     }
   });
   video.addEventListener('error', () => {
     if (!st || !video.getAttribute('src')) return;
-    if (switchToCompat(t('Format not supported directly, converting with ffmpeg…'))) return;
+    if (switchToCompat(T('Format not supported directly, converting with ffmpeg…'))) return;
     showError(isCompat()
-      ? t('Playback failed. The torrent may have too few peers. Try another source.')
-      : t('This device cannot play this file format. Pick an MP4/x264 source, or install ffmpeg on the server to enable compatibility mode.'));
+      ? T('Playback failed. The torrent may have too few peers. Try another source.')
+      : T('This device cannot play this file format. Pick an MP4/x264 source, or install ffmpeg on the server to enable compatibility mode.'));
   });
-  video.addEventListener('ended', () => { if (nextEpisode()) { toast(t('Playing next episode…')); playNext(); } else close(); });
+  video.addEventListener('ended', () => { if (nextEpisode()) { toast(T('Playing next episode…')); playNext(); } else close(); });
 
   // -------- controls
   const togglePlay = () => (video.paused ? video.play() : video.pause());
@@ -1374,19 +2151,20 @@ const player = (() => {
   // Returns true when the key was consumed.
   function handleKey(e, isBack) {
     if (!st) return false;
-    const k = e.key;
+    const k = e.key, code = e.keyCode;
     wake();
     if (isBack) { if (!panel.hidden) closePanel(); else close(); return true; }
     if (!panel.hidden) return false; // let spatial nav move inside the panel
     const focused = document.activeElement;
     const hidden = root.classList.contains('idle');
-    if (k === 'MediaPlayPause' || k === ' ' && focused?.tagName !== 'BUTTON') { togglePlay(); return true; }
-    if (k === 'MediaPlay') { video.play(); return true; }
-    if (k === 'MediaPause') { video.pause(); return true; }
-    if (k === 'MediaFastForward' || (k === 'ArrowRight' && (hidden || focused === seekBar))) { seekTo(now() + (e.shiftKey ? 60 : 10)); return true; }
-    if (k === 'MediaRewind' || (k === 'ArrowLeft' && (hidden || focused === seekBar))) { seekTo(now() - (e.shiftKey ? 60 : 10)); return true; }
+    if (k === 'MediaPlayPause' || (k === ' ' && focused?.tagName !== 'BUTTON')) { togglePlay(); return true; }
+    if (k === 'MediaPlay' || code === 415) { video.play(); return true; }
+    if (k === 'MediaPause' || code === 19) { video.pause(); return true; }
+    if (k === 'MediaStop' || code === 413) { close(); return true; }
+    if (k === 'MediaFastForward' || code === 417 || (k === 'ArrowRight' && (hidden || focused === seekBar))) { seekTo(now() + (e.shiftKey ? 60 : 10)); return true; }
+    if (k === 'MediaRewind' || code === 412 || (k === 'ArrowLeft' && (hidden || focused === seekBar))) { seekTo(now() - (e.shiftKey ? 60 : 10)); return true; }
     if (hidden && (k === 'ArrowUp' || k === 'ArrowDown')) { $('#pPlay').focus(); return true; }
-    if (hidden && k === 'Enter') { togglePlay(); return true; }
+    if (hidden && (k === 'Enter' || code === 23)) { togglePlay(); return true; }
     if (k === 'f') { $('#pFull').onclick(); return true; }
     if (k === 's' || k === 'c') { $('#pSubs').onclick(); return true; }
     return false;
@@ -1395,56 +2173,199 @@ const player = (() => {
   return { open, close, handleKey, isOpen: () => !!st, panel, root };
 })();
 
+// ---------------------------------------------------------------- TV on-screen keyboard
+const TV_KB_LAYOUTS = {
+  lower: [
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+    ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
+    ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', '-'],
+    ['⇧', 'z', 'x', 'c', 'v', 'b', 'n', 'm', '.', '⌫'],
+  ],
+  upper: [
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+    ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
+    ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', '_'],
+    ['⇧', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '/', '⌫'],
+  ],
+  sym: [
+    ['http://', 'https://', ':7070', '.com', '.json'],
+    [':', '/', '.', '-', '_', '?', '=', '&', '@', '#'],
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+    ['+', '*', '~', '(', ')', '[', ']', ',', ';', '⌫'],
+  ],
+  fa: [
+    ['ض', 'ص', 'ث', 'ق', 'ف', 'غ', 'ع', 'ه', 'خ', 'ح', 'ج'],
+    ['ش', 'س', 'ی', 'ب', 'ل', 'ا', 'ت', 'ن', 'م', 'ک', 'گ'],
+    ['ظ', 'ط', 'ز', 'ر', 'ذ', 'د', 'پ', 'و', 'چ', 'ژ', '⌫'],
+  ],
+};
+
+function openTvKeyboard(input, { label = T('Type text'), onDone } = {}) {
+  const d = $('#tvkb');
+  if (!input) return;
+  let val = input.value || '';
+  let mode = 'lower';
+  let confirmed = false;
+  const prevFocus = document.activeElement;
+
+  const syncInput = () => {
+    input.value = val;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+
+  const render = focusSelector => {
+    const rows = TV_KB_LAYOUTS[mode];
+    d.innerHTML = `
+      <div class="tvkb-head">
+        <h1 id="tvkbTitle" style="font-size:1.1rem;margin:0">${esc(label)}</h1>
+        <div class="sort-bar">
+          <button type="button" class="sort-chip focusable ${mode === 'lower' || mode === 'upper' ? 'active' : ''}" data-mode="lower">EN</button>
+          <button type="button" class="sort-chip focusable ${mode === 'sym' ? 'active' : ''}" data-mode="sym">123 / URL</button>
+          <button type="button" class="sort-chip focusable ${mode === 'fa' ? 'active' : ''}" data-mode="fa">فارسی</button>
+        </div>
+      </div>
+      <div class="tvkb-preview" dir="auto">${val ? `${esc(val)}<span class="cursor"></span>` : `<span class="placeholder">${esc(input.placeholder || T('Empty'))}</span><span class="cursor"></span>`}</div>
+      <div class="tvkb-rows">
+        ${rows.map(r => `<div class="tvkb-row">${r.map(k => `<button type="button" class="tvkb-key focusable ${k === '⇧' && mode === 'upper' ? 'active' : ''}" data-k="${esc(k)}">${esc(k)}</button>`).join('')}</div>`).join('')}
+        <div class="tvkb-row">
+          <button type="button" class="tvkb-key wide focusable" data-act="clear">${T('Clear')}</button>
+          <button type="button" class="tvkb-key space focusable" data-act="space">${T('Space')}</button>
+          <button type="button" class="tvkb-key wide focusable" data-act="cancel">${T('Cancel')}</button>
+          <button type="button" class="tvkb-key wide active focusable" data-act="done">${T('Done')}</button>
+        </div>
+      </div>`;
+
+    d.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => { mode = b.dataset.mode; render(`[data-mode="${mode}"]`); });
+    d.querySelectorAll('[data-k]').forEach(b => b.onclick = () => {
+      const k = b.dataset.k;
+      if (k === '⇧') { mode = mode === 'upper' ? 'lower' : 'upper'; return render('[data-k="⇧"]'); }
+      if (k === '⌫') val = val.slice(0, -1);
+      else val += k;
+      syncInput();
+      render(`[data-k="${CSS.escape(k)}"]`);
+    });
+    d.querySelector('[data-act="clear"]').onclick = () => { val = ''; syncInput(); render('[data-act="clear"]'); };
+    d.querySelector('[data-act="space"]').onclick = () => { val += ' '; syncInput(); render('[data-act="space"]'); };
+    d.querySelector('[data-act="cancel"]').onclick = () => d.close();
+    d.querySelector('[data-act="done"]').onclick = () => {
+      confirmed = true;
+      syncInput();
+      d.close();
+      if (onDone) onDone(val);
+    };
+    (focusSelector ? d.querySelector(focusSelector) : d.querySelector('.tvkb-rows .tvkb-key'))?.focus();
+  };
+
+  d.onclose = () => {
+    d.onclose = null;
+    if (!confirmed || !onDone) (input.isConnected ? input : prevFocus)?.focus?.();
+  };
+  d.showModal();
+  render();
+}
+
+function bindKbTriggers(scope) {
+  scope.querySelectorAll('[data-kb]').forEach(btn => {
+    btn.onclick = () => {
+      const target = scope.querySelector('#' + CSS.escape(btn.dataset.kb)) || document.getElementById(btn.dataset.kb);
+      if (target) openTvKeyboard(target, { label: btn.dataset.kbLabel || T('Type text') });
+    };
+  });
+}
+
 // ---------------------------------------------------------------- settings
-async function openSettings() {
+async function openSettings(opts = {}) {
   const d = $('#settings');
-  const langOpts = [['fa', t('Farsi only')], ['fa,en', t('Farsi + English')], ['en', t('English only')], ['fa,en,ar,tr', t('Farsi, English, Arabic, Turkish')]];
-  const qualityOpts = [['1080p', t('1080p (recommended)')], ['4K', t('4K when available')], ['720p', t('720p (slow connections)')]];
+  const langOpts = [['fa', 'Farsi only'], ['fa,en', 'Farsi + English'], ['en', 'English only'], ['fa,en,ar,tr', 'Farsi, English, Arabic, Turkish']];
+  const qualityOpts = [['1080p', '1080p (recommended)'], ['4K', '4K when available'], ['720p', '720p (slow connections)']];
+  const curSize = Number(settings.subSize) || 34;
+  const sizePresets = [[24, 'Small (24px)'], [30, 'Compact (30px)'], [34, 'Medium (34px · default)'], [42, 'Large (42px)'], [52, 'Extra large (52px)']];
+  const sizeOpts = sizePresets.some(([v]) => v === curSize) ? sizePresets : [...sizePresets, [curSize, 'Custom ({size}px)']].sort((a, b) => a[0] - b[0]);
+  const colorOpts = [['#ffffff', 'White'], ['#fde047', 'Yellow'], ['#f4b85a', 'Amber'], ['#67e8f9', 'Cyan'], ['#6ee7b7', 'Mint']];
+  let chosenColor = colorOpts.some(([v]) => v === settings.subColor) ? settings.subColor : '#ffffff';
+  const bgOpts = [['rgba(0,0,0,0.52)', 'Translucent dark box'], ['rgba(0,0,0,0.88)', 'Solid dark box'], ['transparent', 'Transparent (outline only)']];
+  const curBg = bgOpts.some(([v]) => v === settings.subBg) ? settings.subBg : 'rgba(0,0,0,0.52)';
   const desktop = window.CineMoyDesktop ? await window.CineMoyDesktop.info().catch(() => null) : null;
   d.innerHTML = `
-    <h2 style="margin-top:0">${t('Settings')}</h2>
-    <label for="sUiLang">${t('Language')}</label>
-    <select id="sUiLang" class="focusable">${LANGUAGES.map(([v, label]) => `<option value="${v}" ${v === lang ? 'selected' : ''}>${label}</option>`).join('')}</select>
-    <label for="sQuality">${t('Quality for the Play button')}</label>
-    <select id="sQuality" class="focusable">${qualityOpts.map(([v, l]) => `<option value="${v}" ${v === settings.quality ? 'selected' : ''}>${l}</option>`).join('')}</select>
-    <div class="hint">${t('Play picks a well-seeded source in this quality that plays on this device. You can still choose any source from the list.')}</div>
+    <h1 id="settingsTitle" style="margin-top:0;font-size:1.35rem">${T('Settings')}</h1>
 
-    <label for="sTorrentio">${t('Torrentio addon URL')}</label>
-    <input id="sTorrentio" class="focusable" placeholder="${esc(serverConfig.defaults.torrentio || 'https://torrentio.strem.fun')}" value="${esc(settings.torrentio)}">
-    <div class="hint">${t('Leave empty for the default. To filter qualities or use Real-Debrid / AllDebrid / Premiumize, open <a href="https://torrentio.strem.fun/configure" target="_blank" rel="noopener">torrentio.strem.fun/configure</a>, then copy the install link (stremio://… or https://…/manifest.json) here.')}</div>
+    <label for="sLang">${T('Interface language')}</label>
+    <select id="sLang" class="focusable">
+      <option value="en" ${lang === 'en' ? 'selected' : ''}>English</option>
+      <option value="fa" ${lang === 'fa' ? 'selected' : ''}>فارسی</option>
+    </select>
 
-    <label for="sSubdl">${t('SubDL API key')}</label>
-    <input id="sSubdl" class="focusable" value="${esc(settings.subdlKey)}" placeholder="${esc(t('Optional, but strongly recommended for Farsi'))}">
-    <div class="hint">${t('Free at <a href="https://subdl.com/panel/api" target="_blank" rel="noopener">subdl.com/panel/api</a>. SubDL has the largest collection of Farsi subtitles (it hosts the old Subscene archive). OpenSubtitles is always searched without a key.')}</div>
+    <label for="sQuality">${T('Quality for the Play button')}</label>
+    <select id="sQuality" class="focusable">${qualityOpts.map(([v, l]) => `<option value="${v}" ${v === settings.quality ? 'selected' : ''}>${esc(T(l))}</option>`).join('')}</select>
+    <div class="hint">${T('Play picks a well-seeded source in this quality that plays on this device. You can still choose any source from the list.')}</div>
 
-    <label for="sLangs">${t('Subtitle languages')}</label>
-    <select id="sLangs" class="focusable">${langOpts.map(([v, l]) => `<option value="${v}" ${v === settings.subLangs ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <label for="sTorrentio">${T('Torrentio addon URL')}</label>
+    ${kbRowHtml(`<input id="sTorrentio" class="focusable" placeholder="${esc(serverConfig.defaults.torrentio || 'https://torrentio.strem.fun')}" value="${esc(settings.torrentio)}">`, 'sTorrentio', T('Torrentio addon URL'))}
+    <div class="hint">${T('Leave empty for the default. To filter qualities or use Real-Debrid / AllDebrid / Premiumize, open {link}, then copy the install link (stremio://… or https://…/manifest.json) here.', { link: '<a href="https://torrentio.strem.fun/configure" target="_blank" rel="noopener">torrentio.strem.fun/configure</a>' })}</div>
 
-    <label style="display:flex;gap:.6rem;align-items:center"><input type="checkbox" id="sAuto" class="focusable" style="width:auto" ${settings.autoSub ? 'checked' : ''}> ${t('Automatically turn on the best Farsi subtitle')}</label>
+    <label for="sSubdl">${T('SubDL API key')}</label>
+    ${kbRowHtml(`<input id="sSubdl" class="focusable" value="${esc(settings.subdlKey)}" placeholder="${esc(T('Optional, but strongly recommended for Farsi'))}">`, 'sSubdl', T('SubDL API key'))}
+    <div class="hint">${T('Free at {link}. SubDL has the largest collection of Farsi subtitles (it hosts the old Subscene archive). OpenSubtitles is always searched without a key.', { link: '<a href="https://subdl.com/panel/api" target="_blank" rel="noopener">subdl.com/panel/api</a>' })}</div>
 
-    <label for="sAddons">${t('Extra Stremio subtitle addons')}</label>
-    <input id="sAddons" class="focusable" value="${esc(settings.subAddons)}" placeholder="https://example-addon/manifest.json, …">
-    <div class="hint">${t('Comma-separated. Any Stremio subtitles addon works here.')}</div>
+    <label for="sLangs">${T('Subtitle languages')}</label>
+    <select id="sLangs" class="focusable">${langOpts.map(([v, l]) => `<option value="${v}" ${v === settings.subLangs ? 'selected' : ''}>${esc(T(l))}</option>`).join('')}</select>
+
+    <label style="display:flex;gap:.6rem;align-items:center"><input type="checkbox" id="sAuto" class="focusable" style="width:auto" ${settings.autoSub ? 'checked' : ''}> ${T('Automatically turn on the best Farsi subtitle')}</label>
+
+    <label for="sSubSize">${T('Subtitle size')}</label>
+    <select id="sSubSize" class="focusable">${sizeOpts.map(([v, l]) => `<option value="${v}" ${v === curSize ? 'selected' : ''}>${esc(T(l, { size: v }))}</option>`).join('')}</select>
+
+    <label>${T('Subtitle color')}</label>
+    <div class="swatch-row" id="sSubColors">
+      ${colorOpts.map(([v, l]) => `<button type="button" class="swatch focusable ${v === chosenColor ? 'active' : ''}" data-sub-color="${v}"><i style="background:${v}"></i><span>${T(l)}</span></button>`).join('')}
+    </div>
+
+    <label for="sSubBg">${T('Subtitle background')}</label>
+    <select id="sSubBg" class="focusable">${bgOpts.map(([v, l]) => `<option value="${v}" ${v === curBg ? 'selected' : ''}>${esc(T(l))}</option>`).join('')}</select>
+
+    <div class="sub-preview"><span class="line" id="sSubSample" dir="auto">Sample subtitle · نمونه زیرنویس فارسی</span></div>
+
+    <label for="sAddons">${T('Extra Stremio subtitle addons')}</label>
+    ${kbRowHtml(`<input id="sAddons" class="focusable" value="${esc(settings.subAddons)}" placeholder="https://example-addon/manifest.json, …">`, 'sAddons', T('Extra subtitle addons'))}
+    <div class="hint">${T('Comma-separated. Any Stremio subtitles addon works here.')}</div>
 
     ${desktop ? `
-    <label style="display:flex;gap:.6rem;align-items:center"><input type="checkbox" id="sLan" class="focusable" style="width:auto" ${desktop.lanSharing ? 'checked' : ''}> ${t('Share with TVs and phones on my network')}</label>
-    <div class="hint">${t('Lets devices on your Wi-Fi use this PC to stream. Off by default, so nobody else on your network can use it. Changing this restarts CineMoy.')}
-      ${desktop.lanSharing && desktop.addresses.length ? `<br>${t('Open on your TV: <b>{addresses}</b>', { addresses: desktop.addresses.map(esc).join(`</b> ${t('or')} <b>`) })}` : ''}</div>` : ''}
+    <label style="display:flex;gap:.6rem;align-items:center"><input type="checkbox" id="sLan" class="focusable" style="width:auto" ${desktop.lanSharing ? 'checked' : ''}> ${T('Share with TVs and phones on my network')}</label>
+    <div class="hint">${T('Lets devices on your Wi-Fi use this PC to stream. Off by default, so nobody else on your network can use it. Changing this restarts CineMoy.')}
+      ${desktop.lanSharing && desktop.addresses.length ? `<br>${T('Open on your TV:')} <b>${desktop.addresses.map(esc).join('</b> or <b>')}</b>` : ''}</div>` : ''}
 
-    <label for="sApi">${t('Server address (advanced)')}</label>
-    <input id="sApi" class="focusable" value="${esc(settings.apiBase)}" placeholder="${esc(t('Same as this page'))}">
-    <div class="hint">${t('Only needed when this UI is installed as a separate TV app. Example: http://192.168.1.20:7070.')}<br>
-      ${t('Server ffmpeg: <b>{status}</b>', { status: serverConfig.ffmpeg ? t('found ✓') : t('not installed') })}.</div>
+    <label for="sApi">${T('Server address (advanced)')}</label>
+    ${kbRowHtml(`<input id="sApi" class="focusable" value="${esc(settings.apiBase)}" placeholder="${esc(T('Same as this page'))}">`, 'sApi', T('Server address'))}
+    <div class="hint">${T('Only needed when this UI is installed as a separate TV app. Example: http://192.168.1.20:7070.')}
+      ${T('Server ffmpeg: {state}', { state: `<b>${serverConfig.ffmpeg ? T('found ✓') : T('not installed')}</b>` })}.</div>
 
     <div class="about">CineMoy ${esc(serverConfig.version || '')}
-      ${updatePlatform() ? `<button class="pill focusable" id="sUpdate">${t('Check for updates')}</button>` : ''}</div>
+      ${updatePlatform() ? `<button class="pill focusable" id="sUpdate">${T('Check for updates')}</button>` : ''}</div>
 
-    <div class="actions"><button class="pill focusable" id="sCancel">${t('Cancel')}</button><button class="pill primary focusable" id="sSave">${t('Save')}</button></div>`;
+    <div class="actions"><button class="pill focusable" id="sCancel">${T('Cancel')}</button><button class="pill primary focusable" id="sSave">${T('Save')}</button></div>`;
+  bindKbTriggers(d);
+  const updatePreview = () => {
+    const sample = $('#sSubSample');
+    if (!sample) return;
+    const sz = Number($('#sSubSize').value) || 34;
+    sample.style.fontSize = Math.round(sz * 0.62) + 'px';
+    sample.style.color = chosenColor;
+    sample.style.background = $('#sSubBg').value;
+  };
+  updatePreview();
+  $('#sSubSize').onchange = updatePreview;
+  $('#sSubBg').onchange = updatePreview;
+  d.querySelectorAll('[data-sub-color]').forEach(btn => btn.onclick = () => {
+    chosenColor = btn.dataset.subColor;
+    d.querySelectorAll('[data-sub-color]').forEach(b => b.classList.toggle('active', b === btn));
+    updatePreview();
+  });
   d.showModal();
-  $('#sQuality').focus();
+  $(opts.focusApi ? '#sApi' : '#sQuality').focus();
   $('#sCancel').onclick = () => d.close();
   if ($('#sUpdate')) $('#sUpdate').onclick = () => { d.close(); checkForUpdate(true); };
   $('#sSave').onclick = async () => {
+    const nextLang = $('#sLang').value === 'fa' ? 'fa' : 'en';
     settings = {
       ...settings,
       quality: $('#sQuality').value,
@@ -1452,19 +2373,28 @@ async function openSettings() {
       subdlKey: $('#sSubdl').value.trim(),
       subLangs: $('#sLangs').value,
       autoSub: $('#sAuto').checked,
+      subSize: Number($('#sSubSize').value) || 34,
+      subColor: chosenColor,
+      subBg: $('#sSubBg').value,
       subAddons: $('#sAddons').value.trim(),
       apiBase: $('#sApi').value.trim(),
     };
     store.set('settings', settings);
+    if (nextLang !== lang) {
+      lang = nextLang;
+      setLang(lang);
+      store.set('lang', lang);
+      applyShell();
+    }
+    applySubStyle();
     jsonCache.clear(); // the server or Torrentio address may have changed
     d.close();
     if (desktop && $('#sLan').checked !== desktop.lanSharing) {
-      toast(t('Restarting CineMoy…'));
+      toast(T('Restarting CineMoy…'));
       return window.CineMoyDesktop.setLanSharing($('#sLan').checked);
     }
-    if ($('#sUiLang').value !== lang) return setLanguage($('#sUiLang').value);
     await loadServerConfig();
-    toast(t('Settings saved'));
+    toast(T('Settings saved'));
     router();
   };
 }
@@ -1486,15 +2416,15 @@ async function checkForUpdate(manual = false) {
   store.set('updateChecked', Date.now());
   try {
     const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' } });
-    if (!r.ok) throw new Error(r.status === 404 ? 'no release published yet' : `HTTP ${r.status}`);
+    if (!r.ok) throw new Error(r.status === 404 ? T('no release published yet') : `HTTP ${r.status}`);
     const rel = await r.json();
     const latest = String(rel.tag_name || '').replace(/^v/i, '');
-    if (!isNewer(latest, serverConfig.version)) { if (manual) toast(t('You have the latest version ({version}).', { version: serverConfig.version })); return; }
+    if (!isNewer(latest, serverConfig.version)) { if (manual) toast(T('You have the latest version ({version}).', { version: serverConfig.version })); return; }
     if (!manual && store.get('updateSkipped') === latest) return;
     const asset = await pickAsset(platform, rel.assets || []);
     showUpdate(rel, latest, asset);
   } catch (e) {
-    if (manual) toast(t('Could not check for updates: {error}', { error: e.message }));
+    if (manual) toast(T('Could not check for updates: {error}', { error: e.message }));
   }
 }
 
@@ -1517,13 +2447,13 @@ function showUpdate(rel, latest, asset) {
   const d = $('#update');
   const android = updatePlatform() === 'android';
   d.innerHTML = `
-    <h2 style="margin-top:0">${t('CineMoy {version} is available', { version: esc(latest) })}</h2>
-    <p class="muted">${t('You have version {version}.', { version: esc(serverConfig.version) })}</p>
+    <h2 style="margin-top:0">${esc(T('CineMoy {version} is available', { version: latest }))}</h2>
+    <p class="muted">${esc(T('You have version {version}.', { version: serverConfig.version }))}</p>
     ${rel.body ? `<div class="notes">${esc(rel.body.slice(0, 4000))}</div>` : ''}
     <div class="actions">
-      <button class="pill focusable" id="uSkip">${t('Skip this version')}</button>
-      <button class="pill focusable" id="uLater">${t('Later')}</button>
-      <button class="pill primary focusable" id="uGo">${asset ? (android ? t('Download & install') : t('Download')) : t('Open release page')}</button>
+      <button class="pill focusable" id="uSkip">${T('Skip this version')}</button>
+      <button class="pill focusable" id="uLater">${T('Later')}</button>
+      <button class="pill primary focusable" id="uGo">${asset ? (android ? T('Download & install') : T('Download')) : T('Open release page')}</button>
     </div>`;
   d.showModal();
   $('#uGo').focus();
@@ -1533,26 +2463,30 @@ function showUpdate(rel, latest, asset) {
     if (!asset) { window.open(rel.html_url, '_blank'); return d.close(); }
     if (!android) {
       window.open(asset.browser_download_url, '_blank'); // opens in the default browser
-      toast(t('Downloading in your browser. Run the file to update CineMoy.'), 8000);
+      toast(T('Downloading in your browser. Run the file to update CineMoy.'), 8000);
       return d.close();
     }
     const btn = $('#uGo');
     btn.disabled = true;
-    btn.textContent = t('Downloading…');
-    window.__cmUpdateProgress = pct => { btn.textContent = t('Downloading… {pct}%', { pct: lang === 'fa' ? faDigits(pct) : pct }); };
+    btn.textContent = T('Downloading…');
+    window.__cmUpdateProgress = pct => { btn.textContent = T('Downloading… {pct}%', { pct }); };
     window.__cmUpdateDone = () => d.close(); // Android's installer takes over
-    window.__cmUpdateError = msg => { btn.disabled = false; btn.textContent = t('Try again'); toast(t('Update failed: {error}', { error: msg }), 6000); };
+    window.__cmUpdateError = msg => { btn.disabled = false; btn.textContent = T('Try again'); toast(T('Update failed: {error}', { error: msg }), 6000); };
     window.CineMoyAndroid.installUpdate(asset.browser_download_url);
   };
 }
-$('#settingsBtn').onclick = openSettings;
+$('#settingsBtn').onclick = () => openSettings();
+if ($('#sideSettingsBtn')) $('#sideSettingsBtn').onclick = () => openSettings();
+$('#langBtn').onclick = () => switchLang(lang === 'fa' ? 'en' : 'fa');
+if ($('#sideLangBtn')) $('#sideLangBtn').onclick = () => switchLang(lang === 'fa' ? 'en' : 'fa');
 
 // ---------------------------------------------------------------- spatial navigation (TV remotes)
-const openDialog = () => document.querySelector('dialog[open]');
+const openDialog = () => document.activeElement?.closest?.('dialog[open]') || [...document.querySelectorAll('dialog[open]')].pop() || null;
 const FOCUSABLE = '.focusable, button, input, select, a[href]';
+const isVisibleEl = el => (el.checkVisibility ? el.checkVisibility() : el.getClientRects().length > 0);
 function candidates(scope) {
   // tabindex="-1" (logo, "See all" headings) is mouse-only; the row's own "See all" tile covers remotes.
-  return [...scope.querySelectorAll(FOCUSABLE)].filter(el => !el.disabled && el.getAttribute('tabindex') !== '-1' && !el.closest('[hidden]') && el.getClientRects().length);
+  return [...scope.querySelectorAll(FOCUSABLE)].filter(el => !el.disabled && el.getAttribute('tabindex') !== '-1' && !el.closest('[hidden]') && isVisibleEl(el));
 }
 // Held arrow keys: jump instead of animating, so the view keeps up with the focus.
 const INSTANT = (() => { try { document.createElement('div').scrollTo({ top: 0, behavior: 'instant' }); return 'instant'; } catch { return 'auto'; } })();
@@ -1566,18 +2500,43 @@ function moveFocus(dir, fast) {
   const cur = document.activeElement;
   if (!list.includes(cur)) { list[0]?.focus(); return; }
   const a = cur.getBoundingClientRect();
-  let best = null, bestScore = Infinity;
+  const aCx = (a.left + a.right) / 2, aCy = (a.top + a.bottom) / 2;
+  let bestAligned = null, bestAlignedScore = Infinity;
+  let bestFallback = null, bestFallbackScore = Infinity;
   for (const el of list) {
     if (el === cur) continue;
     const b = el.getBoundingClientRect();
-    let gap, cross;
-    if (dir === 'left') { if (b.right > a.left + 4) continue; gap = a.left - b.right; cross = Math.max(0, Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom)) ? Math.abs((a.top + a.bottom) / 2 - (b.top + b.bottom) / 2) : 0; }
-    else if (dir === 'right') { if (b.left < a.right - 4) continue; gap = b.left - a.right; cross = Math.max(0, Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom)) ? Math.abs((a.top + a.bottom) / 2 - (b.top + b.bottom) / 2) : 0; }
-    else if (dir === 'up') { if (b.bottom > a.top + 4) continue; gap = a.top - b.bottom; cross = Math.abs((a.left + a.right) / 2 - (b.left + b.right) / 2); }
-    else { if (b.top < a.bottom - 4) continue; gap = b.top - a.bottom; cross = Math.abs((a.left + a.right) / 2 - (b.left + b.right) / 2); }
-    const score = gap + cross * 2;
-    if (score < bestScore) { bestScore = score; best = el; }
+    let gap, overlap, crossOffset;
+    if (dir === 'left') {
+      if (b.right > a.left + 4) continue;
+      gap = Math.max(0, a.left - b.right);
+      overlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      crossOffset = Math.abs(aCy - (b.top + b.bottom) / 2);
+    } else if (dir === 'right') {
+      if (b.left < a.right - 4) continue;
+      gap = Math.max(0, b.left - a.right);
+      overlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      crossOffset = Math.abs(aCy - (b.top + b.bottom) / 2);
+    } else if (dir === 'up') {
+      if (b.bottom > a.top + 4) continue;
+      gap = Math.max(0, a.top - b.bottom);
+      overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      crossOffset = Math.abs(aCx - (b.left + b.right) / 2);
+    } else {
+      if (b.top < a.bottom - 4) continue;
+      gap = Math.max(0, b.top - a.bottom);
+      overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      crossOffset = Math.abs(aCx - (b.left + b.right) / 2);
+    }
+    if (overlap > 0) {
+      const score = gap + crossOffset * 0.5;
+      if (score < bestAlignedScore) { bestAlignedScore = score; bestAligned = el; }
+    } else {
+      const score = gap + crossOffset * 2;
+      if (score < bestFallbackScore) { bestFallbackScore = score; bestFallback = el; }
+    }
   }
+  const best = bestAligned || bestFallback;
   if (best) {
     best.focus({ preventScroll: true });
     const vertical = dir === 'up' || dir === 'down';
@@ -1599,23 +2558,61 @@ function moveFocus(dir, fast) {
 
 const isTyping = () => {
   const el = document.activeElement;
-  return el && (el.tagName === 'INPUT' && !['checkbox', 'file'].includes(el.type) || el.tagName === 'TEXTAREA');
+  return el && (el.tagName === 'INPUT' && !['checkbox', 'file', 'button', 'submit', 'reset'].includes(el.type) || el.tagName === 'TEXTAREA');
 };
+function canEscapeInput(el, dir) {
+  if (dir === 'up' || dir === 'down') return true;
+  const v = el.value || '';
+  if (!v.length) return true;
+  try {
+    const s = el.selectionStart, end = el.selectionEnd;
+    if (s == null || end == null) return true;
+    return dir === 'left' ? (s === 0 && end === 0) : (s === v.length && end === v.length);
+  } catch {
+    return true;
+  }
+}
+function exitTvApp() {
+  try { window.webOSSystem?.platformBack?.(); return; } catch {}
+  try { window.PalmSystem?.platformBack?.(); return; } catch {}
+  try { window.tizen?.application?.getCurrentApplication?.()?.exit?.(); } catch {}
+}
 
 document.addEventListener('keydown', e => {
   const k = e.key, code = e.keyCode;
-  const isBack = k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || code === 461 || code === 10009 || (k === 'Backspace' && !isTyping());
+  const active = document.activeElement;
+  const typing = isTyping();
+  // Tizen IME keys: 65376 = Done, 65385 = Cancel
+  if (typing && code === 65385) { active.blur(); e.preventDefault(); return; }
+  if (typing && code === 65376) {
+    e.preventDefault();
+    if (active === $('#searchInput')) $('#searchForm').requestSubmit?.() || $('#searchForm').dispatchEvent(new Event('submit', { cancelable: true }));
+    else active.blur();
+    return;
+  }
+  const isBack = k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || code === 461 || code === 10009 || (k === 'Backspace' && !typing);
   if (player.isOpen() && !openDialog() && player.handleKey(e, isBack)) { e.preventDefault(); return; }
   if (isBack) {
-    if (openDialog()) return; // native dialog handles Escape
-    if (isTyping()) { document.activeElement.blur(); e.preventDefault(); return; }
+    if (typing) { active.blur(); e.preventDefault(); return; }
+    const dlg = openDialog();
+    if (dlg) {
+      if (k !== 'Escape') { e.preventDefault(); dlg.close(); } // native dialog handles Escape; TV Back (461/10009) needs close()
+      return;
+    }
     if (location.hash && location.hash !== '#/') { e.preventDefault(); history.back(); }
+    else if (code === 461 || code === 10009 || k === 'GoBack') { e.preventDefault(); exitTvApp(); }
     return;
+  }
+  // Toggle checkboxes or activate label file inputs with Enter (TV remotes lack Space).
+  if (k === 'Enter' || code === 23) {
+    if (e.isComposing || code === 229) return;
+    if (active?.tagName === 'INPUT' && active.type === 'checkbox') { e.preventDefault(); active.click(); return; }
+    if (active?.tagName === 'LABEL') { e.preventDefault(); active.querySelector('input')?.click(); return; }
   }
   const dir = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' }[k];
   if (!dir) return;
-  if (isTyping() && (dir === 'left' || dir === 'right')) return;
-  if (document.activeElement?.tagName === 'SELECT' && (dir === 'up' || dir === 'down') && !matchMedia('(pointer: none)').matches) return;
+  if (typing && !canEscapeInput(active, dir)) return;
+  if (active?.tagName === 'SELECT' && (dir === 'up' || dir === 'down') && !matchMedia('(pointer: none)').matches) return;
   e.preventDefault();
   // Remotes repeat a held key ~30 times a second; a few steps a second is enough and stays smooth.
   const t = performance.now();
@@ -1624,26 +2621,26 @@ document.addEventListener('keydown', e => {
   moveFocus(dir, e.repeat);
 });
 let lastMove = 0;
-// Enter on a focused <label> (file picker) or link-like element.
-document.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && document.activeElement?.tagName === 'LABEL') document.activeElement.querySelector('input')?.click();
-});
 
 // Android's Back button calls this; returning false lets the app exit from the home screen.
 window.__cmBack = () => {
+  if (isTyping()) { document.activeElement.blur(); return true; }
   if (openDialog()) { openDialog().close(); return true; }
   if (player.isOpen() && !player.root.hidden) { player.close(); return true; }
-  if (isTyping()) { document.activeElement.blur(); return true; }
   if (location.hash && location.hash !== '#/') { history.back(); return true; }
   return false;
 };
 
 // Samsung Tizen needs media keys registered explicitly.
-try { ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaFastForward', 'MediaRewind'].forEach(k => window.tizen?.tvinputdevice?.registerKey(k)); } catch { /* not Tizen */ }
+try { ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaFastForward', 'MediaRewind', 'MediaStop'].forEach(k => window.tizen?.tvinputdevice?.registerKey(k)); } catch { /* not Tizen */ }
 
 // ---------------------------------------------------------------- router + boot
 // Results update while typing; Enter (or the TV keyboard's Search key) moves to the results.
 const searchHash = q => `#/search/${encodeURIComponent(q)}`;
+function updateSearchClear() {
+  const btn = $('#searchClear');
+  if (btn) btn.hidden = !$('#searchInput').value;
+}
 function runSearch(q) {
   if (location.hash === searchHash(q)) return false;
   if (location.hash.startsWith('#/search/')) { history.replaceState(history.state, '', searchHash(q)); router(); }
@@ -1651,18 +2648,47 @@ function runSearch(q) {
   return true;
 }
 let searchTimer;
-$('#searchInput').addEventListener('input', () => {
+const searchInputEl = $('#searchInput');
+searchInputEl.addEventListener('input', () => {
+  updateSearchClear();
   clearTimeout(searchTimer);
-  const q = $('#searchInput').value.trim();
+  const q = searchInputEl.value.trim();
   if (q.length >= 2) searchTimer = setTimeout(() => runSearch(q), 450);
 });
+searchInputEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) return;
+  if (e.key === 'Enter' && !searchInputEl.value.trim()) {
+    e.preventDefault();
+    searchInputEl.focus();
+  }
+});
+$('#searchClear').onclick = () => {
+  clearTimeout(searchTimer);
+  searchInputEl.value = '';
+  updateSearchClear();
+  searchInputEl.focus();
+};
+$('#searchKbBtn').onclick = () => {
+  openTvKeyboard(searchInputEl, {
+    label: T('Search movies & series'),
+    onDone: val => {
+      const q = val.trim();
+      if (!q) { searchInputEl.focus(); return; }
+      focusResults = true;
+      if (!runSearch(q) && view.dataset.page === 'search') { focusResults = false; ($('.page .poster-card') || $('.page .sort-chip'))?.focus(); }
+    },
+  });
+};
 $('#searchForm').onsubmit = e => {
   e.preventDefault();
   clearTimeout(searchTimer);
-  const q = $('#searchInput').value.trim();
+  const q = searchInputEl.value.trim();
   if (!q) return;
   focusResults = true;
-  if (!runSearch(q) && view.dataset.page === 'search' && $('.page .poster-card')) { focusResults = false; $('.page .poster-card').focus(); }
+  if (!runSearch(q) && view.dataset.page === 'search' && ($('.page .poster-card') || $('.page .sort-chip'))) {
+    focusResults = false;
+    ($('.page .poster-card') || $('.page .sort-chip')).focus();
+  }
 };
 
 // The top bar gets a solid background once the page scrolls under it.
@@ -1671,14 +2697,18 @@ addEventListener('scroll', () => $('#topbar').classList.toggle('solid', scrollY 
 document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => navMemory.delete(t.getAttribute('href'))));
 
 function router() {
+  clearInterval(dlTimer);
   const h = hashKey();
   let m;
   if ((m = h.match(/^#\/title\/(movie|series)\/([^/]+)(?:\/([^/]+))?$/))) return detail(m[1], decodeURIComponent(m[2]), m[3] && decodeURIComponent(m[3]));
   if ((m = h.match(/^#\/search\/(.+)$/))) return search(decodeURIComponent(m[1]));
-  if (document.activeElement !== $('#searchInput')) $('#searchInput').value = '';
-  if ((m = h.match(/^#\/browse\/(movie|series)\/(top|year)\/([^/]*)$/))) return browse(m[1], m[2], decodeURIComponent(m[3]));
-  if ((m = h.match(/^#\/library(?:\/([^/]+))?$/))) return libraryPage(m[1] && decodeURIComponent(m[1]));
+  if (document.activeElement !== $('#searchInput')) { $('#searchInput').value = ''; updateSearchClear(); }
+  if (h === '#/downloads') return downloadsPage();
+  if (h === '#/donate') return donatePage();
   if (h === '#/profile') return profilePage();
+  if (h === '#/discover') return discoverPage();
+  if ((m = h.match(/^#\/browse\/(movie|series)\/(top|year|imdbRating)\/([^/]*)$/))) return browse(m[1], m[2], decodeURIComponent(m[3]));
+  if ((m = h.match(/^#\/library(?:\/([^/]+))?$/))) return libraryPage(m[1] && decodeURIComponent(m[1]));
   if (h === '#/movies') return shelves('movie');
   if (h === '#/series') return shelves('series');
   return shelves('home');
@@ -1691,11 +2721,24 @@ addEventListener('hashchange', e => {
 });
 
 async function loadServerConfig() {
-  try { serverConfig = await getJSON('/api/config'); }
-  catch { toast(t('Cannot reach the CineMoy server. Check "Server address" in Settings.'), 8000); }
+  try {
+    serverConfig = await getJSON('/api/config');
+    return true;
+  } catch {
+    const packagedTv = location.protocol === 'file:' || (!!(window.tizen || window.webOSSystem || window.PalmSystem) && !settings.apiBase);
+    if (packagedTv && !settings.apiBase) openSettings({ focusApi: true });
+    toast(T('Cannot reach the CineMoy server. Check "Server address" in Settings.'), 8000);
+    return false;
+  }
 }
 
-translateDom();
-await loadServerConfig();
-router();
-setTimeout(checkForUpdate, 4000);
+async function boot() {
+  applyShell();
+  updateSearchClear();
+  await loadServerConfig();
+  router();
+  refreshDlBadge();
+  setInterval(refreshDlBadge, 8000);
+  setTimeout(checkForUpdate, 4000);
+}
+boot();

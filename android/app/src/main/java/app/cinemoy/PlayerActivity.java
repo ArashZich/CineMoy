@@ -1,7 +1,9 @@
 package app.cinemoy;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -37,6 +39,7 @@ import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import androidx.media3.ui.CaptionStyleCompat;
 import androidx.media3.ui.PlayerView;
 import androidx.media3.ui.SubtitleView;
@@ -65,25 +68,25 @@ import java.util.concurrent.Executors;
  */
 @OptIn(markerClass = UnstableApi.class)
 public class PlayerActivity extends Activity {
+    // The web UI sends its text in the chosen language, keyed by the English text.
+    private JSONObject uiText = new JSONObject();
+    private String l(String english) {
+        return uiText.optString(english, english);
+    }
     public static final String EXTRA_REQUEST = "request";
     public static final String EXTRA_POSITION = "position";
     public static final String EXTRA_DURATION = "duration";
     public static final String EXTRA_ENDED = "ended";
 
     private static final float SYNC_STEP = 0.5f;
-    // The web UI sends its text in the chosen language, keyed by the English text.
-    private JSONObject uiText = new JSONObject();
     // Left-to-right mark: keeps "فارسی · Provider · release" in reading order in menus.
     private static final String LTR = "‎";
-
-    private String l(String english) {
-        return uiText.optString(english, english);
-    }
 
     private ExoPlayer player;
     private PlayerView view;
     private SubtitleView subsView;
     private View topBar;
+    private View topScrim;
     private TextView titleView;
     private TextView statusView;
     private String statusUrl;
@@ -112,6 +115,7 @@ public class PlayerActivity extends Activity {
         view = findViewById(R.id.player);
         subsView = findViewById(R.id.subs);
         topBar = findViewById(R.id.topBar);
+        topScrim = findViewById(R.id.topScrim);
         titleView = findViewById(R.id.title);
         statusView = findViewById(R.id.status);
         goFullscreen();
@@ -130,7 +134,47 @@ public class PlayerActivity extends Activity {
         titleView.setText(subtitle.isEmpty() ? title : title + "\n" + subtitle);
         statusUrl = req.optString("statusUrl");
 
-        // Torrents can take a while to find peers: generous timeouts, and a bigger buffer.
+        // Adapt buffer sizes & byte caps to device RAM so low-memory TVs/phones don't OOM alongside NodeEngine.
+        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        long totalMb = 2048;
+        int memClass = 192;
+        boolean lowRam = false;
+        if (am != null) {
+            am.getMemoryInfo(mi);
+            if (mi.totalMem > 0) totalMb = mi.totalMem / (1024L * 1024L);
+            memClass = am.getMemoryClass();
+            lowRam = am.isLowRamDevice() || totalMb <= 2560 || memClass <= 192;
+        }
+        final int targetBufferBytes;
+        final int minBufferMs;
+        final int maxBufferMs;
+        final int playbackMs;
+        final int rebufferMs;
+        final int backBufferMs;
+        if (lowRam) {
+            targetBufferBytes = 16 * 1024 * 1024;
+            minBufferMs = 10_000;
+            maxBufferMs = 25_000;
+            playbackMs = 2_000;
+            rebufferMs = 4_500;
+            backBufferMs = 5_000;
+        } else if (totalMb <= 4608) {
+            targetBufferBytes = 36 * 1024 * 1024;
+            minBufferMs = 15_000;
+            maxBufferMs = 45_000;
+            playbackMs = 2_500;
+            rebufferMs = 5_000;
+            backBufferMs = 10_000;
+        } else {
+            targetBufferBytes = 64 * 1024 * 1024;
+            minBufferMs = 20_000;
+            maxBufferMs = 60_000;
+            playbackMs = 2_500;
+            rebufferMs = 6_000;
+            backBufferMs = 15_000;
+        }
+
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setConnectTimeoutMs(60_000)
                 .setReadTimeoutMs(60_000)
@@ -139,10 +183,14 @@ public class PlayerActivity extends Activity {
                 .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
                 .setEnableDecoderFallback(true);
         DefaultLoadControl load = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(30_000, 120_000, 3_000, 10_000)
+                .setTargetBufferBytes(targetBufferBytes)
+                .setBufferDurationsMs(minBufferMs, maxBufferMs, playbackMs, rebufferMs)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .setBackBuffer(backBufferMs, true)
                 .build();
         player = new ExoPlayer.Builder(this, renderers)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http)))
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http))
+                        .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy(6)))
                 .setLoadControl(load)
                 .build();
         view.setPlayer(player);
@@ -150,10 +198,11 @@ public class PlayerActivity extends Activity {
         view.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility -> {
             titleView.setVisibility(visibility);
             topBar.setVisibility(visibility);
+            topScrim.setVisibility(visibility);
             updateStatusVisibility();
         });
-        styleSubtitles(view.getSubtitleView());
-        styleSubtitles(subsView);
+        styleSubtitles(view.getSubtitleView(), req);
+        styleSubtitles(subsView, req);
         linkFocus();
 
         findViewById(R.id.subsBtn).setOnClickListener(v -> showSubtitleMenu());
@@ -240,10 +289,42 @@ public class PlayerActivity extends Activity {
 
     // ------------------------------------------------------------------ subtitles
 
-    private void styleSubtitles(SubtitleView sv) {
+    private static int parseCssColor(String raw, int fallback) {
+        if (raw == null) return fallback;
+        String s = raw.trim();
+        if (s.isEmpty()) return fallback;
+        if ("transparent".equalsIgnoreCase(s)) return Color.TRANSPARENT;
+        if (s.startsWith("#")) {
+            try { return Color.parseColor(s); } catch (IllegalArgumentException ignored) { return fallback; }
+        }
+        if (s.regionMatches(true, 0, "rgba(", 0, 5) || s.regionMatches(true, 0, "rgb(", 0, 4)) {
+            int open = s.indexOf('('), close = s.lastIndexOf(')');
+            if (open < 0 || close <= open) return fallback;
+            String[] parts = s.substring(open + 1, close).split(",");
+            if (parts.length < 3) return fallback;
+            try {
+                int r = Math.max(0, Math.min(255, Math.round(Float.parseFloat(parts[0].trim()))));
+                int g = Math.max(0, Math.min(255, Math.round(Float.parseFloat(parts[1].trim()))));
+                int b = Math.max(0, Math.min(255, Math.round(Float.parseFloat(parts[2].trim()))));
+                float alpha = parts.length >= 4 ? Float.parseFloat(parts[3].trim()) : 1f;
+                int a = Math.max(0, Math.min(255, Math.round(alpha * 255f)));
+                return Color.argb(a, r, g, b);
+            } catch (NumberFormatException ignored) {
+                return fallback;
+            }
+        }
+        try { return Color.parseColor(s); } catch (IllegalArgumentException ignored) { return fallback; }
+    }
+
+    private void styleSubtitles(SubtitleView sv, JSONObject req) {
         if (sv == null) return;
-        sv.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * 1.3f);
-        sv.setStyle(new CaptionStyleCompat(Color.WHITE, 0x66000000, Color.TRANSPARENT,
+        double subSize = req != null ? req.optDouble("subSize", 34) : 34;
+        if (Double.isNaN(subSize) || subSize <= 0) subSize = 34;
+        float scale = (float) Math.max(0.75, Math.min(2.2, (subSize / 34.0) * 1.3));
+        int fgColor = parseCssColor(req != null ? req.optString("subColor", "") : "", Color.WHITE);
+        int bgColor = parseCssColor(req != null ? req.optString("subBg", "") : "", 0x66000000);
+        sv.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * scale);
+        sv.setStyle(new CaptionStyleCompat(fgColor, bgColor, Color.TRANSPARENT,
                 CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, Typeface.DEFAULT_BOLD));
     }
 
@@ -283,7 +364,7 @@ public class PlayerActivity extends Activity {
             Toast.makeText(this, l("No subtitles found for this video"), Toast.LENGTH_LONG).show();
             return;
         }
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
                 .setTitle(l("Subtitles"))
                 .setSingleChoiceItems(labels.toArray(new String[0]), checked, (d, which) -> {
                     actions.get(which).run();
@@ -403,12 +484,12 @@ public class PlayerActivity extends Activity {
         row.addView(earlier);
         row.addView(value);
         row.addView(later);
-        AlertDialog dialog = new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
                 .setTitle(l("Subtitle sync"))
                 .setMessage(l("If the text comes before the voices, press “later”. If it comes after, press “earlier”."))
                 .setView(row)
                 .setPositiveButton(l("Done"), null)
-                .setNeutralButton("Reset", null)
+                .setNeutralButton(l("Reset"), null)
                 .create();
         dialog.setOnShowListener(d -> {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> { delay = 0; shownKey = ""; show.run(); });
@@ -491,7 +572,7 @@ public class PlayerActivity extends Activity {
                 || error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
                 ? l("This source could not be loaded (too few peers?). Try another source.")
                 : l("Playback failed: ") + error.getErrorCodeName();
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
                 .setTitle("CineMoy")
                 .setMessage(msg)
                 .setPositiveButton(l("Close"), (d, w) -> finish())
